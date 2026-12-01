@@ -1,0 +1,184 @@
+package proxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// Chat is a chat completion request, checked for x402: what its quote needs,
+// and the body to send the gateway.
+type Chat struct {
+	Model  string
+	Stream bool
+	// MaxTokens is the request's output bound: what it set (the smaller of
+	// max_tokens and max_completion_tokens), or the default.
+	MaxTokens int64
+	// Body is the request as the gateway gets it: the client's, with its
+	// output bound written as max_tokens alone.
+	Body []byte
+	// bounded: the client set the output bound.
+	bounded bool
+}
+
+// badRequest is a request refused before any payment: a 400 with its message.
+type badRequest string
+
+func (e badRequest) Error() string { return string(e) }
+
+// refused are the request fields x402 does not sell in its first round
+// (实施方案 v0.2, 五): tools, and audio out. Images, audio and files in are
+// refused in the messages.
+var refused = []string{"tools", "tool_choice", "functions", "function_call", "audio"}
+
+// ParseChat checks a request body: text messages only, one choice, and an
+// output bound, defaultMax when it sets none. The model's own limit is
+// checked by Chat.Fit.
+func ParseChat(body []byte, defaultMax int64) (*Chat, error) {
+	var req map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil || req == nil {
+		return nil, badRequest("the body is not a JSON object")
+	}
+	c := &Chat{}
+	if err := json.Unmarshal(req["model"], &c.Model); err != nil || !validModel(c.Model) {
+		return nil, badRequest("model is required: a model id")
+	}
+	if raw, ok := req["stream"]; ok && !isNull(raw) {
+		if err := json.Unmarshal(raw, &c.Stream); err != nil {
+			return nil, badRequest("stream must be true or false")
+		}
+	}
+	for _, f := range refused {
+		if raw, ok := req[f]; ok && !isNull(raw) {
+			return nil, badRequest(f + " is not supported for pay-per-request calls")
+		}
+	}
+	if raw, ok := req["n"]; ok && !isNull(raw) {
+		var n int64
+		if err := json.Unmarshal(raw, &n); err != nil || n != 1 {
+			return nil, badRequest("n must be 1")
+		}
+	}
+	if raw, ok := req["modalities"]; ok && !isNull(raw) {
+		var m []string
+		if err := json.Unmarshal(raw, &m); err != nil || len(m) != 1 || m[0] != "text" {
+			return nil, badRequest(`modalities may only be ["text"]`)
+		}
+	}
+	if err := checkMessages(req["messages"]); err != nil {
+		return nil, err
+	}
+	var bound int64
+	for _, f := range []string{"max_tokens", "max_completion_tokens"} {
+		raw, ok := req[f]
+		if !ok || isNull(raw) {
+			continue
+		}
+		var n int64
+		if err := json.Unmarshal(raw, &n); err != nil || n < 1 {
+			return nil, badRequest(f + " must be a positive integer")
+		}
+		if bound == 0 || n < bound {
+			bound = n
+		}
+	}
+	c.bounded = bound != 0
+	if bound == 0 {
+		bound = defaultMax
+	}
+	c.MaxTokens = bound
+	// One bound, as max_tokens: upstreams then cannot read a larger one.
+	delete(req, "max_completion_tokens")
+	req["max_tokens"] = json.RawMessage(fmt.Sprint(bound))
+	var err error
+	if c.Body, err = json.Marshal(req); err != nil {
+		return nil, badRequest("the body could not be re-encoded")
+	}
+	return c, nil
+}
+
+// Fit checks the request against the model's output limit (0: none known).
+// A request that set no bound is given the default, or the model's limit
+// when that is lower.
+func (c *Chat) Fit(maxOutput int64) error {
+	if maxOutput <= 0 || c.MaxTokens <= maxOutput {
+		return nil
+	}
+	if c.bounded {
+		return badRequest(fmt.Sprintf("max_tokens is above the model's limit of %d", maxOutput))
+	}
+	c.MaxTokens = maxOutput
+	return c.setMaxTokens()
+}
+
+func (c *Chat) setMaxTokens() error {
+	var req map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(c.Body))
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
+		return err
+	}
+	req["max_tokens"] = json.RawMessage(fmt.Sprint(c.MaxTokens))
+	var err error
+	c.Body, err = json.Marshal(req)
+	return err
+}
+
+// checkMessages accepts a non-empty list of messages whose content is text:
+// a string, or parts of type "text". Images, audio and files are refused:
+// the input bound is only proven for text.
+func checkMessages(raw json.RawMessage) error {
+	var msgs []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &msgs); err != nil || len(msgs) == 0 {
+		return badRequest("messages is required: a list of messages")
+	}
+	for i, m := range msgs {
+		if m == nil {
+			return badRequest(fmt.Sprintf("messages[%d] is not an object", i))
+		}
+		if raw, ok := m["tool_calls"]; ok && !isNull(raw) {
+			return badRequest("tool calls are not supported for pay-per-request calls")
+		}
+		content, ok := m["content"]
+		if !ok || isNull(content) {
+			continue
+		}
+		var s string
+		if json.Unmarshal(content, &s) == nil {
+			continue
+		}
+		var parts []struct {
+			Type string           `json:"type"`
+			Text *json.RawMessage `json:"text"`
+		}
+		if err := json.Unmarshal(content, &parts); err != nil {
+			return badRequest(fmt.Sprintf("messages[%d].content must be text", i))
+		}
+		for _, p := range parts {
+			var text string
+			if p.Type != "text" || p.Text == nil || json.Unmarshal(*p.Text, &text) != nil {
+				return badRequest(fmt.Sprintf("messages[%d].content may only hold text parts", i))
+			}
+		}
+	}
+	return nil
+}
+
+func isNull(raw json.RawMessage) bool { return len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" }
+
+// validModel accepts catalog-like ids: letters, digits and . _ - / :, at most
+// 128 bytes. The id goes into the control plane's URL path.
+func validModel(id string) bool {
+	if id == "" || len(id) > 128 || strings.Contains(id, "..") || strings.HasPrefix(id, "/") {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._-/:", c)) {
+			return false
+		}
+	}
+	return true
+}

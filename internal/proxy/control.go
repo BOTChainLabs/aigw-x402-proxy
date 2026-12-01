@@ -1,0 +1,278 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Control is the control plane, as the proxy calls it with the control
+// token: the model prices quotes are made at, and x402 orders.
+type Control struct {
+	base  *url.URL
+	token string
+	http  *http.Client
+	log   *slog.Logger
+	// retryBase and retryMax pace a result report's retries.
+	retryBase, retryMax time.Duration
+}
+
+func NewControl(base *url.URL, token string, log *slog.Logger) *Control {
+	return &Control{base: base, token: token, log: log, retryBase: time.Second, retryMax: 30 * time.Second,
+		http: &http.Client{Timeout: 10 * time.Second,
+			// A redirect would carry the control token elsewhere.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+// ErrModelNotFound: the control plane has no such TEE chat model.
+var ErrModelNotFound = errors.New("model not found")
+
+// Model is a TEE model's prices (USD per token, as the control plane writes
+// them) and limits.
+type Model struct {
+	ID               string            `json:"id"`
+	ContextLength    int64             `json:"context_length"`
+	MaxOutputLength  int64             `json:"max_output_length"`
+	OutputModalities []string          `json:"output_modalities"`
+	Pricing          map[string]string `json:"pricing"`
+}
+
+// Model returns a TEE chat model: GET /models/{id}?tee=true, what the
+// gateway's TEE-only host lists. An embedding model (output "embeddings",
+// as the control plane's catalog tells them apart) is not found: a chat
+// completion of it would be paid for and fail.
+func (c *Control) Model(ctx context.Context, id string) (*Model, error) {
+	u := c.base.JoinPath("models").String() + "/" + escapeModel(id) + "?tee=true"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	var m Model
+	status, err := c.do(req, &m)
+	if status == http.StatusNotFound || err == nil && slices.Contains(m.OutputModalities, "embeddings") {
+		return nil, ErrModelNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if m.ID == "" || m.Pricing["prompt"] == "" || m.Pricing["completion"] == "" {
+		return nil, fmt.Errorf("control plane: model %s has no prices", id)
+	}
+	return &m, nil
+}
+
+// escapeModel escapes each segment of a model id, keeping its slashes: the
+// control plane's route takes the rest of the path as the id.
+func escapeModel(id string) string {
+	parts := strings.Split(id, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+// Order is an x402 order as the control plane records it before the
+// payment is settled (POST /x402/orders).
+type Order struct {
+	PaymentOrderID string `json:"payment_order_id"`
+	ChainID        int64  `json:"chain_id"`
+	AssetAddress   string `json:"asset_address"`
+	PaidUnits      int64  `json:"paid_units"`
+	Model          string `json:"model"`
+	Stream         bool   `json:"stream"`
+	PriceInput     string `json:"price_input"`
+	PriceOutput    string `json:"price_output"`
+	PriceCacheRead string `json:"price_cache_read,omitempty"`
+	InputMax       int64  `json:"input_max"`
+	OutputMax      int64  `json:"output_max"`
+}
+
+// CreateOrder records an order. Only a nil error lets the payment be
+// settled: anything else, and the client gets a 503 and pays nothing.
+func (c *Control) CreateOrder(ctx context.Context, o Order) error {
+	_, err := c.post(ctx, "/x402/orders", o)
+	return err
+}
+
+// Result is a request's outcome, as the control plane settles it.
+type Result struct {
+	GatewayRequestID string `json:"gateway_request_id,omitempty"`
+	Result           string `json:"result"` // ok, error or interrupted
+	HTTPStatus       int    `json:"http_status"`
+}
+
+// errFinal is a result report no retry changes: the order is unknown (404)
+// or settled, or has another result (409).
+var errFinal = errors.New("final")
+
+func (c *Control) reportOnce(ctx context.Context, orderID string, r Result) error {
+	status, err := c.post(ctx, "/x402/orders/"+url.PathEscape(orderID)+"/result", r)
+	if status == http.StatusNotFound || status == http.StatusConflict {
+		return fmt.Errorf("%w: %v", errFinal, err)
+	}
+	return err
+}
+
+// Report sends a result in the background, retrying with backoff until the
+// control plane answers it or ctx ends: the answer has been served, and a
+// lost report only delays the settlement, which refunds in full an order
+// without a result 15 minutes after it was made.
+func (c *Control) Report(ctx context.Context, orderID string, r Result) {
+	go func() {
+		wait := c.retryBase
+		for tries := 1; ; tries++ {
+			err := c.reportOnce(ctx, orderID, r)
+			switch {
+			case err == nil:
+				if tries > 1 {
+					c.log.Info("x402: result reported after retrying", "order", orderID, "tries", tries)
+				}
+				return
+			case errors.Is(err, errFinal):
+				c.log.Warn("x402: result refused by the control plane", "order", orderID, "result", r.Result, "err", err)
+				return
+			}
+			c.log.Warn("x402: report result, retrying", "order", orderID, "tries", tries, "err", err)
+			select {
+			case <-ctx.Done():
+				c.log.Error("x402: result not reported before shutdown; the order settles without it", "order", orderID, "result", r.Result)
+				return
+			case <-time.After(wait):
+			}
+			wait = min(2*wait, c.retryMax)
+		}
+	}()
+}
+
+func (c *Control) post(ctx context.Context, path string, body any) (int, error) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base.String()+path, bytes.NewReader(payload))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return c.do(req, nil)
+}
+
+// do sends req with the control token and reads a 200's JSON into out; it
+// returns the status (0 if none came).
+func (c *Control) do(req *http.Request, out any) (int, error) {
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("control plane: %s %s: %w", req.Method, req.URL.Path, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, fmt.Errorf("control plane: %s %s: %w", req.Method, req.URL.Path, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, fmt.Errorf("control plane: %s %s: HTTP %d: %s", req.Method, req.URL.Path, resp.StatusCode, clip(raw, 200))
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("control plane: %s %s: decode: %w", req.Method, req.URL.Path, err)
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+func clip(b []byte, n int) string {
+	if len(b) > n {
+		b = b[:n]
+	}
+	return strings.ToValidUTF8(string(b), "")
+}
+
+// Quote is a request's price: the most it can cost, signed for upfront.
+type Quote struct {
+	Model    string
+	Stream   bool
+	InputMax int64 // the body's bytes plus the chat template's
+	// OutputMax is the request's max_tokens.
+	OutputMax int64
+	// Prices per token, in USD, as the control plane gave them.
+	PriceInput, PriceOutput, PriceCacheRead string
+	// AmountUnits is the amount to sign, in USDT base units (6 decimals).
+	AmountUnits int64
+}
+
+// templateTokens covers what a chat template adds around the messages.
+const templateTokens = 256
+
+// NewQuote prices a request (实施方案 v0.2, 五): input_max = body bytes + 256
+// (each token is at least a byte in the upstreams' BPE and SentencePiece
+// tokenizers, and the body has JSON keys and quotes besides), output_max =
+// max_tokens, amount = ceil((input_max × input price + output_max × output
+// price) × 10^6), in integers until the one rounding.
+func NewQuote(c *Chat, m *Model) (*Quote, error) {
+	q := &Quote{Model: m.ID, Stream: c.Stream, InputMax: int64(len(c.Body)) + templateTokens, OutputMax: c.MaxTokens,
+		PriceInput: m.Pricing["prompt"], PriceOutput: m.Pricing["completion"], PriceCacheRead: m.Pricing["input_cache_read"]}
+	in, err := nanos(q.PriceInput)
+	if err != nil {
+		return nil, err
+	}
+	out, err := nanos(q.PriceOutput)
+	if err != nil {
+		return nil, err
+	}
+	if q.PriceCacheRead != "" {
+		if _, err := nanos(q.PriceCacheRead); err != nil {
+			return nil, err
+		}
+	}
+	// Nanodollars, then base units of 10^-6 USD: 1000 nanodollars each.
+	total := new(big.Int).Mul(big.NewInt(q.InputMax), in)
+	total.Add(total, new(big.Int).Mul(big.NewInt(q.OutputMax), out))
+	units, rem := new(big.Int).QuoRem(total, big.NewInt(1000), new(big.Int))
+	if rem.Sign() > 0 {
+		units.Add(units, big.NewInt(1))
+	}
+	if !units.IsInt64() || units.Sign() <= 0 {
+		return nil, fmt.Errorf("quote of %s out of range", units)
+	}
+	q.AmountUnits = units.Int64()
+	return q, nil
+}
+
+// nanos parses a non-negative USD amount with at most 9 decimals into
+// nanodollars.
+func nanos(s string) (*big.Int, error) {
+	whole, frac, _ := strings.Cut(s, ".")
+	if whole == "" || len(frac) > 9 || !digitsOnly(whole) || !digitsOnly(frac) || len(whole) > 12 {
+		return nil, fmt.Errorf("price %q is not a USD amount with at most 9 decimals", s)
+	}
+	n, _ := new(big.Int).SetString(whole+frac+strings.Repeat("0", 9-len(frac)), 10)
+	return n, nil
+}
+
+func digitsOnly(s string) bool {
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Order returns the order to record for this quote, once AgentPay has made
+// the payment order on chainID and asset.
+func (q *Quote) Order(paymentOrderID string, chainID int64, asset string) Order {
+	return Order{PaymentOrderID: paymentOrderID, ChainID: chainID, AssetAddress: asset, PaidUnits: q.AmountUnits,
+		Model: q.Model, Stream: q.Stream, PriceInput: q.PriceInput, PriceOutput: q.PriceOutput,
+		PriceCacheRead: q.PriceCacheRead, InputMax: q.InputMax, OutputMax: q.OutputMax}
+}

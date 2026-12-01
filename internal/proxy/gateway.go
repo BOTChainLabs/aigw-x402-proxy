@@ -1,0 +1,281 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// Gateway forwards to the AI Gateway inside the CVM, as the x402 account,
+// on the TEE-only host.
+type Gateway struct {
+	base *url.URL
+	host string
+	key  string
+	http *http.Client
+	// maxCapture bounds the answer kept for replay: the provider SDK's
+	// result limit. A longer answer is still served in full.
+	maxCapture int
+}
+
+// upstreamWait bounds the wait for the gateway's response headers: a JSON
+// answer comes whole, after the model finished, and the gateway waits up to
+// 600 s between upstream reads.
+const upstreamWait = 11 * time.Minute
+
+func NewGateway(base *url.URL, host, key string) *Gateway {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = upstreamWait
+	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+	return &Gateway{base: base, host: host, key: key, maxCapture: 8 << 20,
+		http: &http.Client{Transport: t,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+// Outcome is what came of forwarding a chat request.
+type Outcome struct {
+	Status int
+	Header http.Header
+	// Body is the answer as served, for replay; nil when it was longer than
+	// the capture limit (Truncated).
+	Body      []byte
+	Truncated bool
+	// GatewayID is the gateway's id of the request (its response's "id"),
+	// under which it reports usage; empty if none was seen.
+	GatewayID string
+	ReceiptID string
+	// Result is ok (answered in full), error (the gateway answered an
+	// error, or could not be reached) or interrupted (the answer was cut
+	// short: the client or the upstream left).
+	Result string
+}
+
+// hopHeaders are not passed on: hop-by-hop headers, the length (a stream
+// is re-chunked) and cookies.
+var hopHeaders = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer",
+	"Transfer-Encoding", "Upgrade", "Content-Length", "Set-Cookie"}
+
+// Chat sends body to the gateway's /v1/chat/completions and serves the
+// answer on w: a JSON answer once whole, a stream chunk by chunk as it
+// comes. extra headers (PAYMENT-RESPONSE) are added to a 2xx answer. The
+// request's context is the client's: if the client leaves, the gateway call
+// is cancelled, and the gateway records the attempt as the client's leaving.
+func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, stream bool, extra http.Header) Outcome {
+	req, err := g.request(ctx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return g.unreachable(w, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+g.key)
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	resp, err := g.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Outcome{Status: 499, Result: "interrupted"}
+		}
+		return g.unreachable(w, err)
+	}
+	defer resp.Body.Close()
+	out := Outcome{Status: resp.StatusCode, Header: passHeaders(resp.Header), ReceiptID: resp.Header.Get("X-Receipt-Id")}
+	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+	for k, vs := range out.Header {
+		w.Header()[k] = vs
+	}
+	if ok {
+		for k, vs := range extra {
+			w.Header()[k] = vs
+		}
+	}
+	sse := ok && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+	if !sse {
+		// Whole: the gateway sent it once the model finished.
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(g.maxCapture)+1))
+		if len(body) > g.maxCapture {
+			out.Truncated = true
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, writeErr := w.Write(body)
+		if out.Truncated && writeErr == nil {
+			_, readErr = io.Copy(w, resp.Body)
+		}
+		switch {
+		case !ok:
+			out.Result = "error"
+		case readErr != nil || writeErr != nil:
+			out.Result = "interrupted"
+		default:
+			out.Result = "ok"
+		}
+		if !out.Truncated {
+			out.Body = body
+		}
+		out.GatewayID = jsonID(body)
+		return out
+	}
+	captured, over, done, err := g.relay(w, resp)
+	out.Truncated = over
+	if !over {
+		out.Body = captured
+	}
+	out.GatewayID = streamID(captured)
+	if err != nil || !done {
+		out.Result = "interrupted"
+	} else {
+		out.Result = "ok"
+	}
+	return out
+}
+
+// relay serves an event stream as it comes, flushing each read, and keeps
+// its first maxCapture bytes; over reports that it was longer. done reports
+// whether it ended with the stream's [DONE] event (unknown, so true, past
+// the limit). err is the client's leaving or the gateway's breaking off.
+func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response) (captured []byte, over, done bool, err error) {
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+	var buf bytes.Buffer
+	chunk := make([]byte, 32<<10)
+	for {
+		n, readErr := resp.Body.Read(chunk)
+		if n > 0 {
+			if !over && buf.Len()+n > g.maxCapture {
+				over = true
+			}
+			if !over {
+				buf.Write(chunk[:n])
+			}
+			if _, err := w.Write(chunk[:n]); err != nil {
+				return buf.Bytes(), over, false, err
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return buf.Bytes(), over, false, readErr
+		}
+	}
+	body := buf.Bytes()
+	return body, over, over || bytes.Contains(lastEvent(body), []byte("[DONE]")), nil
+}
+
+// lastEvent is the end of a stream, where its [DONE] is.
+func lastEvent(b []byte) []byte {
+	b = bytes.TrimRight(b, "\r\n")
+	if i := bytes.LastIndex(b, []byte("data:")); i >= 0 {
+		return b[i:]
+	}
+	return nil
+}
+
+// jsonID is the "id" of a JSON answer.
+func jsonID(body []byte) string {
+	var v struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return ""
+	}
+	return v.ID
+}
+
+// streamID is the "id" of a stream's first chunk that has one, read from
+// what was kept of it: its start, even for a stream longer than the limit.
+func streamID(captured []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(captured))
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		data, ok := bytes.CutPrefix(sc.Bytes(), []byte("data:"))
+		if !ok {
+			continue
+		}
+		if id := jsonID(bytes.TrimSpace(data)); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func (g *Gateway) unreachable(w http.ResponseWriter, _ error) Outcome {
+	writeError(w, http.StatusBadGateway, "upstream_error", "The gateway could not be reached")
+	return Outcome{Status: http.StatusBadGateway, Result: "error"}
+}
+
+// request builds a call to the gateway: its address, the TEE-only host.
+func (g *Gateway) request(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, g.base.String()+path, body)
+	if err != nil {
+		return nil, err
+	}
+	// The gateway decides TEE-only routing by this Host: never the client's.
+	req.Host = g.host
+	return req, nil
+}
+
+// Pass forwards a public GET (models, attestation, sessions) as it is: no
+// credentials, the TEE-only host, the answer copied back.
+func (g *Gateway) Pass(w http.ResponseWriter, r *http.Request, path string) {
+	g.get(w, r, path, false)
+}
+
+// get forwards a GET, with the x402 key when withKey.
+func (g *Gateway) get(w http.ResponseWriter, r *http.Request, path string, withKey bool) {
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	req, err := g.request(r.Context(), http.MethodGet, path, nil)
+	if err != nil {
+		g.unreachable(w, err)
+		return
+	}
+	req.Header.Set("Accept", or(r.Header.Get("Accept"), "application/json"))
+	if withKey {
+		req.Header.Set("Authorization", "Bearer "+g.key)
+	}
+	resp, err := g.http.Do(req)
+	if err != nil {
+		g.unreachable(w, err)
+		return
+	}
+	defer resp.Body.Close()
+	for k, vs := range passHeaders(resp.Header) {
+		w.Header()[k] = vs
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, io.LimitReader(resp.Body, 16<<20))
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func passHeaders(h http.Header) http.Header {
+	out := h.Clone()
+	for _, k := range hopHeaders {
+		out.Del(k)
+	}
+	return out
+}
+
+// writeError answers an OpenAI-style error.
+func writeError(w http.ResponseWriter, status int, typ, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": msg, "type": typ}})
+}

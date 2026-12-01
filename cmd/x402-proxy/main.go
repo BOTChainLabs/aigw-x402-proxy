@@ -1,0 +1,66 @@
+// Command x402-proxy is the AI Gateway's pay-per-request entry: x402
+// payments through AgentPay in front of the gateway, in the same CVM. See
+// package proxy and README.md.
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/BOTChainLabs/aigw-x402-proxy/internal/proxy"
+)
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	cfg, err := proxy.LoadConfig()
+	if err != nil {
+		return err
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	results, err := proxy.NewResults(cfg.ResultsDir, cfg.ResultTTL)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go results.RunSweep(ctx, time.Minute, logger)
+	control := proxy.NewControl(cfg.ControlURL, cfg.ControlToken, logger)
+	gateway := proxy.NewGateway(cfg.GatewayURL, cfg.GatewayHost, cfg.GatewayKey)
+	// The payment step (the AgentPay provider SDK) is not wired yet: until
+	// it is, paid calls answer 503 and nothing is charged.
+	var pay proxy.Payer
+	srv := &http.Server{Addr: cfg.Listen, Handler: proxy.NewServer(ctx, cfg, control, gateway, pay, logger).Handler(),
+		// Bodies are at most X402_MAX_BODY_BYTES; answers stream for as long
+		// as the model writes, so there is no write timeout.
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+	errs := make(chan error, 1)
+	go func() {
+		logger.Info("listening", "addr", cfg.Listen, "gateway", cfg.GatewayURL.String(), "gateway_host", cfg.GatewayHost,
+			"results", cfg.ResultsDir, "result_ttl", cfg.ResultTTL.String())
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			errs <- err
+		}
+	}()
+	select {
+	case <-ctx.Done():
+	case err := <-errs:
+		return err
+	}
+	// Answers in progress get a while to finish; their results and reports
+	// that do not are settled by the control plane as unanswered.
+	sctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	return srv.Shutdown(sctx)
+}
