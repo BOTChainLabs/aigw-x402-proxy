@@ -12,7 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -112,7 +112,7 @@ func (s *Results) Save(_ context.Context, key string, r agentpay.FulfillmentResu
 	had, err := s.read(key)
 	switch {
 	case err == nil:
-		if had.Status != r.StatusCode || !sameHeader(had.Header, r.Header) || string(had.Body) != string(r.Body) {
+		if had.Status != r.StatusCode || !maps.EqualFunc(had.Header, r.Header, slices.Equal) || string(had.Body) != string(r.Body) {
 			return agentpay.ErrFulfillmentResultConflict
 		}
 		return nil
@@ -140,13 +140,6 @@ func (s *Results) Save(_ context.Context, key string, r agentpay.FulfillmentResu
 		return err
 	}
 	return os.Rename(tmp.Name(), s.path(key))
-}
-
-func sameHeader(a, b http.Header) bool {
-	if len(a) == 0 && len(b) == 0 {
-		return true
-	}
-	return maps.EqualFunc(a, b, func(x, y []string) bool { return reflect.DeepEqual(x, y) })
 }
 
 // Sweep deletes the results older than ttl, and temporary files left by a

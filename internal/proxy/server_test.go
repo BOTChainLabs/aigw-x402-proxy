@@ -90,18 +90,15 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeControl) result(t *testing.T, id string) Result {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	var r Result
+	waitFor(t, func() bool {
 		f.mu.Lock()
-		r, ok := f.results[id]
-		f.mu.Unlock()
-		if ok {
-			return r
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("no result reported for %s", id)
-	return Result{}
+		defer f.mu.Unlock()
+		var ok bool
+		r, ok = f.results[id]
+		return ok
+	})
+	return r
 }
 
 // fakeGateway checks what every call must carry, and answers with handle.
@@ -199,7 +196,7 @@ func newRig(t *testing.T, handle func(w http.ResponseWriter, r *http.Request), p
 	gu, _ := url.Parse(gs.URL)
 	cfg := &Config{GatewayURL: gu, GatewayHost: teeHost, GatewayKey: x402Key, ControlURL: cu, ControlToken: ctrlToken,
 		MaxBody: 1 << 20, DefaultMaxTokens: 1024}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := slog.New(slog.DiscardHandler)
 	control := NewControl(cu, ctrlToken, log)
 	control.retryBase = 10 * time.Millisecond
 	var payer Payer
@@ -397,7 +394,7 @@ func TestResultReportRetries(t *testing.T) {
 	cs := httptest.NewServer(r.control)
 	defer cs.Close()
 	cu, _ := url.Parse(cs.URL)
-	c := NewControl(cu, ctrlToken, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := NewControl(cu, ctrlToken, slog.New(slog.DiscardHandler))
 	if err := c.reportOnce(context.Background(), "ord_settled", Result{Result: "ok", HTTPStatus: 200}); !errors.Is(err, errFinal) {
 		t.Fatalf("409: %v", err)
 	}
@@ -587,7 +584,7 @@ func TestReportGivesUpOn4xx(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	c := NewControl(u, ctrlToken, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := NewControl(u, ctrlToken, slog.New(slog.DiscardHandler))
 	c.retryBase = time.Millisecond
 	c.Report(context.Background(), "ord_x", Result{Result: "ok", HTTPStatus: 200})
 	if !c.Wait(2*time.Second) || hits.Load() != 1 {
@@ -608,7 +605,7 @@ func TestWaitForReports(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	c := NewControl(u, ctrlToken, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := NewControl(u, ctrlToken, slog.New(slog.DiscardHandler))
 	c.retryBase = 5 * time.Millisecond
 	c.Report(context.Background(), "ord_y", Result{Result: "ok", HTTPStatus: 200})
 	if !c.Wait(2*time.Second) || hits.Load() != 3 {

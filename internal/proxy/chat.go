@@ -38,7 +38,6 @@ var refused = []string{"tools", "tool_choice", "functions", "function_call", "au
 func ParseChat(body []byte, defaultMax int64) (*Chat, error) {
 	var req map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
 	if err := dec.Decode(&req); err != nil || req == nil {
 		return nil, badRequest("the body is not a JSON object")
 	}
@@ -117,7 +116,6 @@ func (c *Chat) Fit(maxOutput int64) error {
 func (c *Chat) setMaxTokens() error {
 	var req map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(c.Body))
-	dec.UseNumber()
 	if err := dec.Decode(&req); err != nil {
 		return err
 	}

@@ -1,12 +1,13 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,9 +22,6 @@ type Gateway struct {
 	host string
 	key  string
 	http *http.Client
-	// maxCapture bounds the answer kept for replay: the provider SDK's
-	// result limit. A longer answer is still served in full.
-	maxCapture int
 }
 
 // upstreamWait bounds the wait for the gateway's response headers: a JSON
@@ -39,7 +37,7 @@ func NewGateway(base *url.URL, host, key string) *Gateway {
 	t := direct()
 	t.ResponseHeaderTimeout = upstreamWait
 	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
-	return &Gateway{base: base, host: host, key: key, maxCapture: 8 << 20,
+	return &Gateway{base: base, host: host, key: key,
 		http: &http.Client{Transport: t,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
@@ -78,7 +76,7 @@ var hopHeaders = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Pro
 func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, stream bool, extra http.Header) Outcome {
 	req, err := g.request(ctx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return g.unreachable(w, err)
+		return unreachable(w)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+g.key)
@@ -90,24 +88,22 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 		if ctx.Err() != nil {
 			return Outcome{Status: 499, Result: "interrupted"}
 		}
-		return g.unreachable(w, err)
+		return unreachable(w)
 	}
 	defer resp.Body.Close()
 	out := Outcome{Status: resp.StatusCode, Header: passHeaders(resp.Header), ReceiptID: resp.Header.Get("X-Receipt-Id")}
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
-	for k, vs := range out.Header {
-		w.Header()[k] = vs
-	}
+	maps.Copy(w.Header(), out.Header)
 	if ok {
-		for k, vs := range extra {
-			w.Header()[k] = vs
-		}
+		maps.Copy(w.Header(), extra)
 	}
 	sse := ok && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	if !sse {
 		// Whole: the gateway sent it once the model finished.
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(g.maxCapture)+1))
-		if len(body) > g.maxCapture {
+		// Kept for replay up to the provider SDK's result limit; a longer
+		// answer is still served in full.
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResult+1))
+		if len(body) > maxResult {
 			out.Truncated = true
 		}
 		w.WriteHeader(resp.StatusCode)
@@ -130,13 +126,13 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 		out.GatewayID = jsonID(body)
 		return out
 	}
-	captured, over, done, err := g.relay(w, resp)
+	captured, over, done := relay(w, resp)
 	out.Truncated = over
 	if !over {
 		out.Body = captured
 	}
 	out.GatewayID = streamID(captured)
-	if err != nil || !done {
+	if !done {
 		out.Result = "interrupted"
 	} else {
 		out.Result = "ok"
@@ -145,10 +141,10 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 }
 
 // relay serves an event stream as it comes, flushing each read, and keeps
-// its first maxCapture bytes; over reports that it was longer. done reports
+// its first maxResult bytes; over reports that it was longer. done reports
 // whether it ended with the stream's [DONE] event (unknown, so true, past
-// the limit). err is the client's leaving or the gateway's breaking off.
-func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response) (captured []byte, over, done bool, err error) {
+// the limit): false when the client left or the gateway broke off.
+func relay(w http.ResponseWriter, resp *http.Response) (captured []byte, over, done bool) {
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
 	var buf bytes.Buffer
@@ -156,14 +152,14 @@ func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response) (captured []
 	for {
 		n, readErr := resp.Body.Read(chunk)
 		if n > 0 {
-			if !over && buf.Len()+n > g.maxCapture {
+			if !over && buf.Len()+n > maxResult {
 				over = true
 			}
 			if !over {
 				buf.Write(chunk[:n])
 			}
 			if _, err := (deadlineWriter{w}).Write(chunk[:n]); err != nil {
-				return buf.Bytes(), over, false, err
+				return buf.Bytes(), over, false
 			}
 			if flusher != nil {
 				flusher.Flush()
@@ -173,11 +169,11 @@ func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response) (captured []
 			break
 		}
 		if readErr != nil {
-			return buf.Bytes(), over, false, readErr
+			return buf.Bytes(), over, false
 		}
 	}
 	body := buf.Bytes()
-	return body, over, over || bytes.Contains(lastEvent(body), []byte("[DONE]")), nil
+	return body, over, over || bytes.Contains(lastEvent(body), []byte("[DONE]"))
 }
 
 // deadlineWriter gives each write to the client writeWait to complete.
@@ -230,10 +226,8 @@ func jsonID(body []byte) string {
 // streamID is the "id" of a stream's first chunk that has one, read from
 // what was kept of it: its start, even for a stream longer than the limit.
 func streamID(captured []byte) string {
-	sc := bufio.NewScanner(bytes.NewReader(captured))
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
-		data, ok := bytes.CutPrefix(sc.Bytes(), []byte("data:"))
+	for line := range bytes.Lines(captured) {
+		data, ok := bytes.CutPrefix(line, []byte("data:"))
 		if !ok {
 			continue
 		}
@@ -244,7 +238,7 @@ func streamID(captured []byte) string {
 	return ""
 }
 
-func (g *Gateway) unreachable(w http.ResponseWriter, _ error) Outcome {
+func unreachable(w http.ResponseWriter) Outcome {
 	writeError(w, http.StatusBadGateway, "upstream_error", "The gateway could not be reached")
 	return Outcome{Status: http.StatusBadGateway, Result: "error"}
 }
@@ -273,31 +267,22 @@ func (g *Gateway) get(w http.ResponseWriter, r *http.Request, path string, withK
 	}
 	req, err := g.request(r.Context(), http.MethodGet, path, nil)
 	if err != nil {
-		g.unreachable(w, err)
+		unreachable(w)
 		return
 	}
-	req.Header.Set("Accept", or(r.Header.Get("Accept"), "application/json"))
+	req.Header.Set("Accept", cmp.Or(r.Header.Get("Accept"), "application/json"))
 	if withKey {
 		req.Header.Set("Authorization", "Bearer "+g.key)
 	}
 	resp, err := g.http.Do(req)
 	if err != nil {
-		g.unreachable(w, err)
+		unreachable(w)
 		return
 	}
 	defer resp.Body.Close()
-	for k, vs := range passHeaders(resp.Header) {
-		w.Header()[k] = vs
-	}
+	maps.Copy(w.Header(), passHeaders(resp.Header))
 	w.WriteHeader(resp.StatusCode)
 	io.Copy(w, io.LimitReader(resp.Body, 16<<20))
-}
-
-func or(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 func passHeaders(h http.Header) http.Header {

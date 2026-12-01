@@ -64,7 +64,7 @@ func LoadConfig() (*Config, error) {
 		return nil, errors.New("set X402_GATEWAY_API_KEY, the x402 account's API key")
 	case len(c.ControlToken) < 32:
 		return nil, errors.New("set CONTROL_TOKEN, the control plane's token (at least 32 characters)")
-	case strings.ContainsAny(c.GatewayHost, "/:@ ") || c.GatewayHost == "":
+	case strings.ContainsAny(c.GatewayHost, "/:@ "):
 		return nil, errors.New("GATEWAY_HOST is a host name, the gateway's TEE-only domain")
 	}
 	if c.ResultTTL, err = duration("X402_RESULT_TTL", time.Hour, time.Minute); err != nil {
