@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,13 +26,36 @@ type Control struct {
 	log   *slog.Logger
 	// retryBase and retryMax pace a result report's retries.
 	retryBase, retryMax time.Duration
+	// reports are the result reports in flight, for Wait.
+	reports sync.WaitGroup
 }
 
 func NewControl(base *url.URL, token string, log *slog.Logger) *Control {
 	return &Control{base: base, token: token, log: log, retryBase: time.Second, retryMax: 30 * time.Second,
-		http: &http.Client{Timeout: 10 * time.Second,
+		http: &http.Client{Timeout: 10 * time.Second, Transport: direct(),
 			// A redirect would carry the control token elsewhere.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+// direct is a transport that ignores HTTP_PROXY and its kind: the token,
+// the key and the prompts go only where they are addressed.
+func direct() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return t
+}
+
+// StartOrder claims a paid order for its one answer, right before the
+// gateway is called. The control plane refuses (409) an order already
+// claimed, answered, settled or closed: an order it has refunded in full
+// must not be answered after all. Only a nil error lets the gateway be
+// called; errors.Is(err, errFinal) means it never will be for this order.
+func (c *Control) StartOrder(ctx context.Context, orderID string) error {
+	status, err := c.post(ctx, "/x402/orders/"+url.PathEscape(orderID)+"/start", struct{}{})
+	if status == http.StatusNotFound || status == http.StatusConflict {
+		return fmt.Errorf("%w: %v", errFinal, err)
+	}
+	return err
 }
 
 // ErrModelNotFound: the control plane has no such TEE chat model.
@@ -115,9 +139,12 @@ type Result struct {
 // or settled, or has another result (409).
 var errFinal = errors.New("final")
 
+// reportOnce sends a result once. A 4xx other than 408 and 429 is final: a
+// retry gets the same answer (404 unknown order, 409 another result or
+// settled, 400 or 401 a bug or a wrong token, which a person fixes).
 func (c *Control) reportOnce(ctx context.Context, orderID string, r Result) error {
 	status, err := c.post(ctx, "/x402/orders/"+url.PathEscape(orderID)+"/result", r)
-	if status == http.StatusNotFound || status == http.StatusConflict {
+	if status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
 		return fmt.Errorf("%w: %v", errFinal, err)
 	}
 	return err
@@ -126,9 +153,11 @@ func (c *Control) reportOnce(ctx context.Context, orderID string, r Result) erro
 // Report sends a result in the background, retrying with backoff until the
 // control plane answers it or ctx ends: the answer has been served, and a
 // lost report only delays the settlement, which refunds in full an order
-// without a result 15 minutes after it was made.
+// without a result 15 minutes after its answer began.
 func (c *Control) Report(ctx context.Context, orderID string, r Result) {
+	c.reports.Add(1)
 	go func() {
+		defer c.reports.Done()
 		wait := c.retryBase
 		for tries := 1; ; tries++ {
 			err := c.reportOnce(ctx, orderID, r)
@@ -152,6 +181,19 @@ func (c *Control) Report(ctx context.Context, orderID string, r Result) {
 			wait = min(2*wait, c.retryMax)
 		}
 	}()
+}
+
+// Wait waits up to d for the result reports in flight, and reports whether
+// they all ended. On shutdown, after the last answer.
+func (c *Control) Wait(d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { c.reports.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 func (c *Control) post(ctx context.Context, path string, body any) (int, error) {

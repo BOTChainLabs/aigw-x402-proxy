@@ -38,10 +38,14 @@ func run() error {
 	go results.RunSweep(ctx, time.Minute, logger)
 	control := proxy.NewControl(cfg.ControlURL, cfg.ControlToken, logger)
 	gateway := proxy.NewGateway(cfg.GatewayURL, cfg.GatewayHost, cfg.GatewayKey)
+	// Result reports outlive the signal: the answers that finish during the
+	// shutdown are reported too, or their orders would be refunded in full.
+	reports, stopReports := context.WithCancel(context.Background())
+	defer stopReports()
 	// The payment step (the AgentPay provider SDK) is not wired yet: until
 	// it is, paid calls answer 503 and nothing is charged.
 	var pay proxy.Payer
-	srv := &http.Server{Addr: cfg.Listen, Handler: proxy.NewServer(ctx, cfg, control, gateway, pay, logger).Handler(),
+	srv := &http.Server{Addr: cfg.Listen, Handler: proxy.NewServer(reports, cfg, control, gateway, pay, logger).Handler(),
 		// Bodies are at most X402_MAX_BODY_BYTES; answers stream for as long
 		// as the model writes, so there is no write timeout.
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
@@ -58,9 +62,16 @@ func run() error {
 	case err := <-errs:
 		return err
 	}
-	// Answers in progress get a while to finish; their results and reports
-	// that do not are settled by the control plane as unanswered.
+	// Answers in progress get 25 s to finish, then their reports 10 s to
+	// reach the control plane (the compose gives the container 40 s). An
+	// answer cut short is reported as interrupted and charged by its usage;
+	// a report that does not get through leaves its order to be refunded in
+	// full.
 	sctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	return srv.Shutdown(sctx)
+	err = srv.Shutdown(sctx)
+	if !control.Wait(10 * time.Second) {
+		logger.Error("x402: shutting down with result reports still pending")
+	}
+	return err
 }

@@ -31,8 +31,12 @@ type Gateway struct {
 // 600 s between upstream reads.
 const upstreamWait = 11 * time.Minute
 
+// writeWait bounds each write to a paid client: one that stops reading
+// would otherwise hold the handler and the gateway's upstream call open.
+var writeWait = time.Minute
+
 func NewGateway(base *url.URL, host, key string) *Gateway {
-	t := http.DefaultTransport.(*http.Transport).Clone()
+	t := direct()
 	t.ResponseHeaderTimeout = upstreamWait
 	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
 	return &Gateway{base: base, host: host, key: key, maxCapture: 8 << 20,
@@ -56,6 +60,9 @@ type Outcome struct {
 	// error, or could not be reached) or interrupted (the answer was cut
 	// short: the client or the upstream left).
 	Result string
+	// Refused: the control plane did not let the order be answered (see
+	// Server.fulfil); the gateway was not called and nothing is reported.
+	Refused bool
 }
 
 // hopHeaders are not passed on: hop-by-hop headers, the length (a stream
@@ -104,9 +111,10 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 			out.Truncated = true
 		}
 		w.WriteHeader(resp.StatusCode)
-		_, writeErr := w.Write(body)
+		dw := deadlineWriter{w}
+		_, writeErr := dw.Write(body)
 		if out.Truncated && writeErr == nil {
-			_, readErr = io.Copy(w, resp.Body)
+			_, readErr = io.Copy(dw, resp.Body)
 		}
 		switch {
 		case !ok:
@@ -154,7 +162,7 @@ func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response) (captured []
 			if !over {
 				buf.Write(chunk[:n])
 			}
-			if _, err := w.Write(chunk[:n]); err != nil {
+			if _, err := (deadlineWriter{w}).Write(chunk[:n]); err != nil {
 				return buf.Bytes(), over, false, err
 			}
 			if flusher != nil {
@@ -172,6 +180,15 @@ func (g *Gateway) relay(w http.ResponseWriter, resp *http.Response) (captured []
 	return body, over, over || bytes.Contains(lastEvent(body), []byte("[DONE]")), nil
 }
 
+// deadlineWriter gives each write to the client writeWait to complete.
+type deadlineWriter struct{ w http.ResponseWriter }
+
+func (d deadlineWriter) Write(p []byte) (int, error) {
+	// Not every ResponseWriter has deadlines (tests' recorders): then none.
+	_ = http.NewResponseController(d.w).SetWriteDeadline(time.Now().Add(writeWait))
+	return d.w.Write(p)
+}
+
 // lastEvent is the end of a stream, where its [DONE] is.
 func lastEvent(b []byte) []byte {
 	b = bytes.TrimRight(b, "\r\n")
@@ -181,15 +198,33 @@ func lastEvent(b []byte) []byte {
 	return nil
 }
 
-// jsonID is the "id" of a JSON answer.
+// jsonID is the top-level "id" of a JSON answer, read from its start, so an
+// answer cut at the capture limit still gives it: the gateway keeps the
+// upstream's key order (serde_json preserve_order) and rewrites id in place,
+// and the upstreams write id first. The key must match exactly.
 func jsonID(body []byte) string {
-	var v struct {
-		ID string `json:"id"`
-	}
-	if json.Unmarshal(body, &v) != nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return ""
 	}
-	return v.ID
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		if key, _ := t.(string); key == "id" {
+			var id string
+			if dec.Decode(&id) != nil {
+				return ""
+			}
+			return id
+		}
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 // streamID is the "id" of a stream's first chunk that has one, read from

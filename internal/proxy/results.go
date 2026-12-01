@@ -158,19 +158,28 @@ func (s *Results) Sweep() int {
 	}
 	n := 0
 	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil || e.IsDir() {
-			continue
-		}
-		// Files are written once, so their time is when they were saved.
-		if s.now().Sub(info.ModTime()) >= s.ttl ||
-			(strings.HasPrefix(e.Name(), ".tmp-") && s.now().Sub(info.ModTime()) >= time.Minute) {
-			if os.Remove(filepath.Join(s.dir, e.Name())) == nil {
-				n++
-			}
+		if !e.IsDir() && s.sweep(filepath.Join(s.dir, e.Name()), strings.HasPrefix(e.Name(), ".tmp-")) {
+			n++
 		}
 	}
 	return n
+}
+
+// sweep deletes one file if it is expired, under the lock Save holds: a
+// result saved again under an expired key is not deleted as it is written.
+func (s *Results) sweep(path string, tmp bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	// Files are written once, so their time is when they were saved.
+	age := s.now().Sub(info.ModTime())
+	if age >= s.ttl || (tmp && age >= time.Minute) {
+		return os.Remove(path) == nil
+	}
+	return false
 }
 
 // RunSweep sweeps every interval until ctx ends.

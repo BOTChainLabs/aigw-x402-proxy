@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -30,6 +33,10 @@ type fakeControl struct {
 	results map[string]Result
 	failing int // result reports to fail with 503 first
 	paths   []string
+	// started are the orders claimed (or settled before); claims are
+	// refused 409 for them, and 503 while down.
+	started map[string]bool
+	down    bool
 }
 
 func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +57,17 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			`"input_modalities":["text"],"output_modalities":["embeddings"],"pricing":{"prompt":"0.000000012","completion":"0"}}`)
 	case strings.HasPrefix(r.URL.Path, "/models/"):
 		w.WriteHeader(http.StatusNotFound)
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/x402/orders/") && strings.HasSuffix(r.URL.Path, "/start"):
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/x402/orders/"), "/start")
+		switch {
+		case f.down:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case f.started[id]:
+			w.WriteHeader(http.StatusConflict)
+		default:
+			f.started[id] = true
+			io.WriteString(w, `{}`)
+		}
 	case strings.HasPrefix(r.URL.Path, "/x402/orders/") && strings.HasSuffix(r.URL.Path, "/result"):
 		if f.failing > 0 {
 			f.failing--
@@ -107,10 +125,13 @@ type fakePayer struct {
 	mu     sync.Mutex
 	quotes []*Quote
 	outs   []Outcome
+	bodies []string // the request bodies the SDK would bind the payment to
 }
 
 func (p *fakePayer) Serve(w http.ResponseWriter, r *http.Request, q *Quote, fulfil Fulfil) {
+	body, _ := io.ReadAll(r.Body)
 	p.mu.Lock()
+	p.bodies = append(p.bodies, string(body))
 	p.quotes = append(p.quotes, q)
 	id := "ord_" + string(rune('a'+len(p.quotes)-1))
 	p.mu.Unlock()
@@ -168,7 +189,8 @@ type rig struct {
 
 func newRig(t *testing.T, handle func(w http.ResponseWriter, r *http.Request), pay bool) *rig {
 	t.Helper()
-	r := &rig{control: &fakeControl{results: map[string]Result{}}, gateway: &fakeGateway{t: t, handle: handle}, payer: &fakePayer{}}
+	r := &rig{control: &fakeControl{results: map[string]Result{}, started: map[string]bool{}},
+		gateway: &fakeGateway{t: t, handle: handle}, payer: &fakePayer{}}
 	cs := httptest.NewServer(r.control)
 	gs := httptest.NewServer(r.gateway)
 	t.Cleanup(cs.Close)
@@ -463,5 +485,169 @@ func TestChatLongStream(t *testing.T) {
 	}
 	if out := r.payer.outcome(t, 0); !out.Truncated || out.Body != nil || out.GatewayID != "req_long" {
 		t.Fatalf("outcome truncated=%v body=%d id=%q", out.Truncated, len(out.Body), out.GatewayID)
+	}
+}
+
+// A JSON answer longer than the replay limit (logprobs, say) still gives its
+// id, which comes first: without it its usage would not be found, and the
+// order refunded in full.
+func TestChatLongJSON(t *testing.T) {
+	r := newRig(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"req_bigjson","object":"chat.completion","choices":[{"message":{"content":"`+
+			strings.Repeat("x", 9<<20)+`"}}],"usage":{"prompt_tokens":1}}`)
+	}, true)
+	resp := r.post(t, chatBody)
+	n, _ := io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if n < 9<<20 {
+		t.Fatalf("served %d bytes", n)
+	}
+	if out := r.payer.outcome(t, 0); !out.Truncated || out.GatewayID != "req_bigjson" || out.Result != "ok" {
+		t.Fatalf("outcome truncated=%v id=%q result=%s", out.Truncated, out.GatewayID, out.Result)
+	}
+}
+
+func TestJSONID(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"id":"req_1","choices":[]}`:           "req_1",
+		`{"object":"x","id":"req_2"}`:           "req_2",
+		`{"id":"req_3","choices":[{"message":"`: "req_3", // cut short
+		`{"ID":"req_4"}`:                        "",      // exact key only
+		`{"choices":[{"id":"inner"}],"x":1}`:    "",      // top level only
+		`[1]`:                                   "",
+		`{"id":5}`:                              "",
+	} {
+		if got := jsonID([]byte(body)); got != want {
+			t.Errorf("%s: %q", body, got)
+		}
+	}
+}
+
+// An order is answered once, after the control plane let it be: one it
+// claimed or settled before (refunded in full, say) gets no answer, and while
+// the control plane is down none is started; the gateway is not called and
+// nothing is reported. The payment step gets the request body as sent.
+func TestChatClaimsTheOrder(t *testing.T) {
+	var calls atomic.Int32
+	r := newRig(t, func(w http.ResponseWriter, req *http.Request) { calls.Add(1); jsonAnswer(w, req) }, true)
+
+	r.control.mu.Lock()
+	r.control.started["ord_a"] = true // the first request's order
+	r.control.mu.Unlock()
+	resp := r.post(t, chatBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("a claimed order: %d", resp.StatusCode)
+	}
+	if out := r.payer.outcome(t, 0); !out.Refused || out.Result != "" {
+		t.Fatalf("outcome %+v", out)
+	}
+
+	r.control.mu.Lock()
+	r.control.down = true
+	r.control.mu.Unlock()
+	resp = r.post(t, chatBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || !r.payer.outcome(t, 1).Refused {
+		t.Fatalf("control plane down: %d", resp.StatusCode)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("the gateway was called %d times", calls.Load())
+	}
+
+	r.control.mu.Lock()
+	r.control.down = false
+	r.control.mu.Unlock()
+	resp = r.post(t, chatBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || calls.Load() != 1 || r.control.result(t, "ord_c").Result != "ok" {
+		t.Fatalf("a new order: %d, %d calls", resp.StatusCode, calls.Load())
+	}
+	r.control.mu.Lock()
+	_, reportedA := r.control.results["ord_a"]
+	r.control.mu.Unlock()
+	if reportedA {
+		t.Fatal("a refused order was reported")
+	}
+	r.payer.mu.Lock()
+	defer r.payer.mu.Unlock()
+	if r.payer.bodies[2] != chatBody {
+		t.Fatalf("the payment step got %q", r.payer.bodies[2])
+	}
+}
+
+// A report the control plane refuses with a 4xx (but 408 or 429) is not
+// retried; Wait sees the reports in flight end.
+func TestReportGivesUpOn4xx(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	c := NewControl(u, ctrlToken, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c.retryBase = time.Millisecond
+	c.Report(context.Background(), "ord_x", Result{Result: "ok", HTTPStatus: 200})
+	if !c.Wait(2*time.Second) || hits.Load() != 1 {
+		t.Fatalf("%d tries", hits.Load())
+	}
+}
+
+// Reports in flight at shutdown are waited for, and go on retrying while
+// their context lives.
+func TestWaitForReports(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	c := NewControl(u, ctrlToken, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c.retryBase = 5 * time.Millisecond
+	c.Report(context.Background(), "ord_y", Result{Result: "ok", HTTPStatus: 200})
+	if !c.Wait(2*time.Second) || hits.Load() != 3 {
+		t.Fatalf("%d tries", hits.Load())
+	}
+}
+
+// A paid client that stops reading does not hold the stream: a write that
+// waits longer than writeWait ends the answer, as interrupted.
+func TestChatClientStopsReading(t *testing.T) {
+	old := writeWait
+	writeWait = 300 * time.Millisecond
+	t.Cleanup(func() { writeWait = old })
+	gatewayDone := make(chan struct{})
+	r := newRig(t, func(w http.ResponseWriter, req *http.Request) {
+		defer close(gatewayDone)
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk := "data: {\"id\":\"req_slow\",\"x\":\"" + strings.Repeat("x", 64<<10) + "\"}\n\n"
+		for req.Context().Err() == nil {
+			if _, err := io.WriteString(w, chunk); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	}, true)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(r.proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		len(streamBody), streamBody)
+	// Never read: the proxy's writes block once the socket buffers fill.
+	select {
+	case <-gatewayDone:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the stream is still held for a client that stopped reading")
+	}
+	if out := r.payer.outcome(t, 0); out.Result != "interrupted" || out.GatewayID != "req_slow" {
+		t.Fatalf("outcome %s %q", out.Result, out.GatewayID)
 	}
 }

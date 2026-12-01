@@ -150,16 +150,18 @@ func checkMessages(raw json.RawMessage) error {
 		if json.Unmarshal(content, &s) == nil {
 			continue
 		}
-		var parts []struct {
-			Type string           `json:"type"`
-			Text *json.RawMessage `json:"text"`
-		}
+		// Parts are read with their exact keys, as the gateway and the
+		// upstreams read them: decoded into a struct, Go would match "Type"
+		// to type too, and pass an image part that also says "Type":"text".
+		// A part holds type and text and nothing else.
+		var parts []map[string]json.RawMessage
 		if err := json.Unmarshal(content, &parts); err != nil {
 			return badRequest(fmt.Sprintf("messages[%d].content must be text", i))
 		}
 		for _, p := range parts {
-			var text string
-			if p.Type != "text" || p.Text == nil || json.Unmarshal(*p.Text, &text) != nil {
+			var typ, text string
+			if len(p) != 2 || json.Unmarshal(p["type"], &typ) != nil || typ != "text" ||
+				json.Unmarshal(p["text"], &text) != nil || isNull(p["text"]) {
 				return badRequest(fmt.Sprintf("messages[%d].content may only hold text parts", i))
 			}
 		}

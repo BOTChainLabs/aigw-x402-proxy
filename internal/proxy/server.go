@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -101,13 +102,30 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "Payments are not configured")
 		return
 	}
+	// The SDK binds the payment to the request as the client sent it.
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	s.pay.Serve(w, r, q, func(w http.ResponseWriter, orderID string, header http.Header) Outcome {
 		return s.fulfil(r.Context(), w, c, orderID, header)
 	})
 }
 
 // fulfil runs a paid request through the gateway and reports its outcome.
+// It first claims the order with the control plane, which lets each order be
+// answered once, and never one it has already refunded in full: a client
+// that resends the payment later must not be answered for free.
 func (s *Server) fulfil(ctx context.Context, w http.ResponseWriter, c *Chat, orderID string, header http.Header) Outcome {
+	if err := s.control.StartOrder(ctx, orderID); err != nil {
+		if errors.Is(err, errFinal) {
+			s.log.Warn("x402: order not answered: claimed, answered or settled before", "order", orderID, "err", err)
+			writeError(w, http.StatusConflict, "invalid_request_error",
+				"This payment's order is closed: it was answered, or refunded in full. For a new answer, send the request again without this payment, for a new quote")
+			return Outcome{Status: http.StatusConflict, Refused: true}
+		}
+		// Not claimed: the same payment can be sent again.
+		s.log.Error("x402: claim the order", "order", orderID, "err", err)
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "The request could not be started; send it again with the same payment")
+		return Outcome{Status: http.StatusServiceUnavailable, Refused: true}
+	}
 	start := time.Now()
 	out := s.gateway.Chat(ctx, w, c.Body, c.Stream, header)
 	if out.ReceiptID != "" {
