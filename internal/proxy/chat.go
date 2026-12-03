@@ -107,7 +107,7 @@ func (c *Chat) Fit(maxOutput int64) error {
 		return nil
 	}
 	if c.bounded {
-		return badRequest(fmt.Sprintf("max_tokens is above the model's limit of %d", maxOutput))
+		return badRequest(fmt.Sprintf("max_tokens is above this model's limit of %d", maxOutput))
 	}
 	c.MaxTokens = maxOutput
 	return c.setMaxTokens()

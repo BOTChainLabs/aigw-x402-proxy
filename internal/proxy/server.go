@@ -12,19 +12,19 @@ import (
 )
 
 // Payer takes the payment for a quoted request, through AgentPay (the
-// provider SDK). It answers the client itself when the request is not paid
-// for yet (402 with the quote, 202 while the payment is pending, an error);
-// once the payment is confirmed it calls fulfil, with the payment order and
-// the headers a paid answer carries (PAYMENT-RESPONSE), and keeps the
-// outcome's body for replay. Before AgentPay settles a payment, it records
-// the order with the control plane (Control.CreateOrder, Quote.Order), and
-// settles only if that succeeded.
+// provider SDK; AgentPay). It answers the client itself when the request is
+// not paid for yet (402 with the quote, 202 while the payment is pending,
+// an error); once the payment is confirmed it calls fulfil, with the
+// payment order, and keeps the answer for replay. Before AgentPay settles a
+// payment, it records the order with the control plane
+// (Control.CreateOrder, Quote.Order), and settles only if that succeeded.
 type Payer interface {
 	Serve(w http.ResponseWriter, r *http.Request, q *Quote, fulfil Fulfil)
 }
 
-// Fulfil serves a paid request on w and returns what came of it.
-type Fulfil func(w http.ResponseWriter, orderID string, header http.Header) Outcome
+// Fulfil serves a paid request on w and returns what came of it. ctx
+// bounds the work: the payer's, which may outlast the client's request.
+type Fulfil func(ctx context.Context, w http.ResponseWriter, orderID string) Outcome
 
 // Server is the proxy's HTTP API: POST /v1/chat/completions, paid per
 // request, and the gateway's public reads.
@@ -88,7 +88,13 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "Pricing is unavailable; nothing was charged")
 		return
 	}
-	if err := c.Fit(m.MaxOutputLength); err != nil {
+	// The answer must fit the SDK's result limit (8 MB, a stream's events
+	// included), so the output is bounded below the model's own limit too.
+	limit := s.cfg.MaxOutputTokens
+	if m.MaxOutputLength > 0 && m.MaxOutputLength < limit {
+		limit = m.MaxOutputLength
+	}
+	if err := c.Fit(limit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -104,8 +110,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	// The SDK binds the payment to the request as the client sent it.
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	s.pay.Serve(w, r, q, func(w http.ResponseWriter, orderID string, header http.Header) Outcome {
-		return s.fulfil(r.Context(), w, c, orderID, header)
+	s.pay.Serve(w, r, q, func(ctx context.Context, w http.ResponseWriter, orderID string) Outcome {
+		return s.fulfil(ctx, w, c, orderID)
 	})
 }
 
@@ -113,7 +119,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 // It first claims the order with the control plane, which lets each order be
 // answered once, and never one it has already refunded in full: a client
 // that resends the payment later must not be answered for free.
-func (s *Server) fulfil(ctx context.Context, w http.ResponseWriter, c *Chat, orderID string, header http.Header) Outcome {
+func (s *Server) fulfil(ctx context.Context, w http.ResponseWriter, c *Chat, orderID string) Outcome {
 	if err := s.control.StartOrder(ctx, orderID); err != nil {
 		if errors.Is(err, errFinal) {
 			s.log.Warn("x402: order not answered: claimed, answered or settled before", "order", orderID, "err", err)
@@ -127,7 +133,13 @@ func (s *Server) fulfil(ctx context.Context, w http.ResponseWriter, c *Chat, ord
 		return Outcome{Status: http.StatusServiceUnavailable, Refused: true}
 	}
 	start := time.Now()
-	out := s.gateway.Chat(ctx, w, c.Body, c.Stream, header)
+	out := s.gateway.Chat(ctx, w, c.Body, c.Stream)
+	if out.Truncated && !c.Stream && out.Result == "ok" {
+		// A JSON answer over the result limit can be neither kept nor
+		// served (the SDK refuses it): the client gets none, so it is not
+		// charged. MaxOutputTokens keeps answers well under the limit.
+		out.Result = "error"
+	}
 	if out.ReceiptID != "" {
 		s.receipts.remember(out.ReceiptID)
 	}

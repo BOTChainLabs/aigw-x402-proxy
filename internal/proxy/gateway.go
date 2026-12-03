@@ -70,10 +70,9 @@ var hopHeaders = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Pro
 
 // Chat sends body to the gateway's /v1/chat/completions and serves the
 // answer on w: a JSON answer once whole, a stream chunk by chunk as it
-// comes. extra headers (PAYMENT-RESPONSE) are added to a 2xx answer. The
-// request's context is the client's: if the client leaves, the gateway call
-// is cancelled, and the gateway records the attempt as the client's leaving.
-func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, stream bool, extra http.Header) Outcome {
+// comes. If ctx ends, the gateway call is cancelled, and the gateway
+// records the attempt as the client's leaving.
+func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, stream bool) Outcome {
 	req, err := g.request(ctx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return unreachable(w)
@@ -94,9 +93,6 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 	out := Outcome{Status: resp.StatusCode, Header: passHeaders(resp.Header), ReceiptID: resp.Header.Get("X-Receipt-Id")}
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 	maps.Copy(w.Header(), out.Header)
-	if ok {
-		maps.Copy(w.Header(), extra)
-	}
 	sse := ok && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	if !sse {
 		// Whole: the gateway sent it once the model finished.

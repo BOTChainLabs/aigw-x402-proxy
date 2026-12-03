@@ -37,6 +37,10 @@ type fakeControl struct {
 	// refused 409 for them, and 503 while down.
 	started map[string]bool
 	down    bool
+	// orders are the orders recorded (POST /x402/orders); refused with 503
+	// while noOrders.
+	orders   map[string]Order
+	noOrders bool
 }
 
 func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +61,18 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			`"input_modalities":["text"],"output_modalities":["embeddings"],"pricing":{"prompt":"0.000000012","completion":"0"}}`)
 	case strings.HasPrefix(r.URL.Path, "/models/"):
 		w.WriteHeader(http.StatusNotFound)
+	case r.Method == http.MethodPost && r.URL.Path == "/x402/orders":
+		var o Order
+		json.NewDecoder(r.Body).Decode(&o)
+		if f.noOrders {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if f.orders == nil {
+			f.orders = map[string]Order{}
+		}
+		f.orders[o.PaymentOrderID] = o
+		io.WriteString(w, `{"status":"CREATED"}`)
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/x402/orders/") && strings.HasSuffix(r.URL.Path, "/start"):
 		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/x402/orders/"), "/start")
 		switch {
@@ -86,6 +102,12 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+func (f *fakeControl) order(id string) Order {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.orders[id]
 }
 
 func (f *fakeControl) result(t *testing.T, id string) Result {
@@ -132,7 +154,8 @@ func (p *fakePayer) Serve(w http.ResponseWriter, r *http.Request, q *Quote, fulf
 	p.quotes = append(p.quotes, q)
 	id := "ord_" + string(rune('a'+len(p.quotes)-1))
 	p.mu.Unlock()
-	out := fulfil(w, id, http.Header{"Payment-Response": {"paid"}})
+	w.Header().Set("Payment-Response", "paid")
+	out := fulfil(r.Context(), w, id)
 	p.mu.Lock()
 	p.outs = append(p.outs, out)
 	p.mu.Unlock()
@@ -186,6 +209,19 @@ type rig struct {
 
 func newRig(t *testing.T, handle func(w http.ResponseWriter, r *http.Request), pay bool) *rig {
 	t.Helper()
+	return newRigPaying(t, handle, func(r *rig, _ *Control, _ *slog.Logger) Payer {
+		if pay {
+			return r.payer
+		}
+		return nil
+	}, nil)
+}
+
+// newRigPaying is a rig whose payer pay makes, with the proxy's control
+// plane client, and its config changed by edit (if any).
+func newRigPaying(t *testing.T, handle func(w http.ResponseWriter, r *http.Request), pay func(*rig, *Control, *slog.Logger) Payer,
+	edit func(*Config)) *rig {
+	t.Helper()
 	r := &rig{control: &fakeControl{results: map[string]Result{}, started: map[string]bool{}},
 		gateway: &fakeGateway{t: t, handle: handle}, payer: &fakePayer{}}
 	cs := httptest.NewServer(r.control)
@@ -195,14 +231,14 @@ func newRig(t *testing.T, handle func(w http.ResponseWriter, r *http.Request), p
 	cu, _ := url.Parse(cs.URL)
 	gu, _ := url.Parse(gs.URL)
 	cfg := &Config{GatewayURL: gu, GatewayHost: teeHost, GatewayKey: x402Key, ControlURL: cu, ControlToken: ctrlToken,
-		MaxBody: 1 << 20, DefaultMaxTokens: 1024}
+		MaxBody: 1 << 20, DefaultMaxTokens: 1024, MaxOutputTokens: 16384}
+	if edit != nil {
+		edit(cfg)
+	}
 	log := slog.New(slog.DiscardHandler)
 	control := NewControl(cu, ctrlToken, log)
 	control.retryBase = 10 * time.Millisecond
-	var payer Payer
-	if pay {
-		payer = r.payer
-	}
+	payer := pay(r, control, log)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	r.proxy = httptest.NewServer(NewServer(ctx, cfg, control, NewGateway(gu, teeHost, x402Key), payer, log).Handler())
@@ -273,7 +309,7 @@ func TestChatGatewayError(t *testing.T) {
 	resp := r.post(t, chatBody)
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 429 || !strings.Contains(string(body), "busy") || resp.Header.Get("Payment-Response") != "" {
+	if resp.StatusCode != 429 || !strings.Contains(string(body), "busy") {
 		t.Fatalf("%d %s", resp.StatusCode, body)
 	}
 	if got := r.control.result(t, "ord_a"); got.Result != "error" || got.HTTPStatus != 429 {
@@ -500,8 +536,13 @@ func TestChatLongJSON(t *testing.T) {
 	if n < 9<<20 {
 		t.Fatalf("served %d bytes", n)
 	}
-	if out := r.payer.outcome(t, 0); !out.Truncated || out.GatewayID != "req_bigjson" || out.Result != "ok" {
+	// Over the SDK's result limit it can be neither kept nor served through
+	// the payment step, so it is reported as an error: not charged.
+	if out := r.payer.outcome(t, 0); !out.Truncated || out.GatewayID != "req_bigjson" || out.Result != "error" {
 		t.Fatalf("outcome truncated=%v id=%q result=%s", out.Truncated, out.GatewayID, out.Result)
+	}
+	if got := r.control.result(t, "ord_a"); got.Result != "error" || got.GatewayRequestID != "req_bigjson" {
+		t.Fatalf("reported %+v", got)
 	}
 }
 

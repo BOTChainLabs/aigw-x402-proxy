@@ -1,4 +1,6 @@
 github.com/BOTChainLabs/agentpay-provider-go v0.1.1 h1:5MazslJh868PpYhoXH29gT+0xqM3EcAnVKCwRMylhxQ=
 github.com/BOTChainLabs/agentpay-provider-go v0.1.1/go.mod h1:IUn3a57+d/PKL1eEUiP2rdDoKk0+yNJk2z8gaUlm0EQ=
+github.com/BOTChainLabs/agentpay-provider-go v0.1.2-rc.1.0.20261203023158-152b3d6b559a h1:U+k7Nb6Zzp6HgKWBUjP/9AwqObHSl9ShhHpCjBDSv2w=
+github.com/BOTChainLabs/agentpay-provider-go v0.1.2-rc.1.0.20261203023158-152b3d6b559a/go.mod h1:IUn3a57+d/PKL1eEUiP2rdDoKk0+yNJk2z8gaUlm0EQ=
 github.com/x402-foundation/x402/go/v2 v2.27.0 h1:Jz6R/eLThWB2EKofTX0Sj6cRCTt6BuLEc6E1QwO5EUY=
 github.com/x402-foundation/x402/go/v2 v2.27.0/go.mod h1:KJZBIAosfnCzZGISFJVxTXKS5N2osJgDppD3Zmsnc4A=

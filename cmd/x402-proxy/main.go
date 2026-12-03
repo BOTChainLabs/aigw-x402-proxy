@@ -42,9 +42,14 @@ func run() error {
 	// shutdown are reported too, or their orders would be refunded in full.
 	reports, stopReports := context.WithCancel(context.Background())
 	defer stopReports()
-	// The payment step (the AgentPay provider SDK) is not wired yet: until
-	// it is, paid calls answer 503 and nothing is charged.
+	// Without AgentPay's settings, paid calls answer 503 and nothing is
+	// charged.
 	var pay proxy.Payer
+	if cfg.Payments() {
+		if pay, err = proxy.NewAgentPay(cfg, control, results, logger); err != nil {
+			return err
+		}
+	}
 	srv := &http.Server{Addr: cfg.Listen, Handler: proxy.NewServer(reports, cfg, control, gateway, pay, logger).Handler(),
 		// Bodies are at most X402_MAX_BODY_BYTES; answers stream for as long
 		// as the model writes, so there is no write timeout.
@@ -52,7 +57,8 @@ func run() error {
 	errs := make(chan error, 1)
 	go func() {
 		logger.Info("listening", "addr", cfg.Listen, "gateway", cfg.GatewayURL.String(), "gateway_host", cfg.GatewayHost,
-			"results", cfg.ResultsDir, "result_ttl", cfg.ResultTTL.String())
+			"results", cfg.ResultsDir, "result_ttl", cfg.ResultTTL.String(), "payments", cfg.Payments(),
+			"agentpay", cfg.AgentPayURL, "agentpay_service", cfg.AgentPayServiceID, "max_output_tokens", cfg.MaxOutputTokens)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}

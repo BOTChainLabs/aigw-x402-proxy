@@ -16,30 +16,45 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
 ## A call
 
 1. `POST /v1/chat/completions`. The proxy checks the request (text messages
-   only, no tools, `n` 1, `max_tokens` within the model's limit, body at most
-   `X402_MAX_BODY_BYTES`) and reads the model's prices from the control plane
-   (`GET /models/{id}?tee=true`). It refuses anything else before a payment:
+   only, no tools, `n` 1, `max_tokens` within the model's limit and
+   `X402_MAX_OUTPUT_TOKENS`, body at most `X402_MAX_BODY_BYTES`) and reads
+   the model's prices from the control plane (`GET /models/{id}?tee=true`). It refuses anything else before a payment:
    400, 404 for a model the TEE host does not serve, 413, or 503 when prices
    cannot be read.
 2. It quotes the most the call can cost: input bound = body bytes + 256,
    output bound = `max_tokens` (1024 when unset; `max_tokens` and
    `max_completion_tokens` become one `max_tokens`, the smaller), amount =
    ceil((input bound × input price + output bound × output price) × 10^6)
-   USDT base units. The client pays that through x402.
-3. Paid, the proxy calls the gateway with the x402 account's key and
-   `Host: GATEWAY_HOST` (the gateway's TEE-only domain: only verified TEE
-   upstreams serve it). A JSON answer is returned whole; a stream is passed on
-   as it comes. The answer is kept on the results volume for retries of the
-   same order.
-4. It reports the outcome to the control plane: the gateway's request id,
+   USDT base units. Without `PAYMENT-SIGNATURE`, the answer is 402 with
+   AgentPay's quote for that amount (`PAYMENT-REQUIRED`).
+3. With a payment (`PAYMENT-SIGNATURE` and `X-AgentPay-Quote-Id`): signed for
+   another amount than the request costs now (the prices changed), 409 and
+   nothing is taken. Else AgentPay prepares the order, the proxy records it
+   with the control plane (`POST /x402/orders`; 503 and no charge if that
+   fails), and only then AgentPay settles it. Still settling: 202 with
+   `Retry-After`, to send the same payment again.
+4. Paid, the proxy claims the order with the control plane (once per order:
+   409 if it was answered or refunded in full before) and calls the gateway
+   with the x402 account's key and `Host: GATEWAY_HOST` (the gateway's
+   TEE-only domain: only verified TEE upstreams serve it). A JSON answer is
+   returned whole, with `PAYMENT-RESPONSE`; a stream is passed on as it comes.
+   The answer is kept on the results volume, AgentPay gets its SHA-256 (never
+   the answer), and the same payment sent again gets the kept answer.
+5. It reports the outcome to the control plane: the gateway's request id,
    `ok`, `error` (the gateway answered an error, or could not be reached) or
    `interrupted` (the stream was cut short). The control plane charges the
    usage the gateway reported, at the quoted prices, and refunds the rest.
 
-The payment step (AgentPay's provider SDK: the 402 quote, settlement, the
-order recorded with the control plane before settling, fulfilment results)
-is the `Payer` hook; until it is wired, `POST /v1/chat/completions` answers
-503 and nothing is charged.
+The payment step is AgentPay's provider SDK (`agentpay-provider-go`, dynamic
+quotes and hash-only fulfilment). Without the `AGENTPAY_*` settings,
+`POST /v1/chat/completions` answers 503 and nothing is charged.
+
+Streams: the SDK sends `200`, the event-stream headers and `PAYMENT-RESPONSE`
+before the gateway answers, so a stream carries no `X-Receipt-Id`, and an
+error after that (the gateway's, or the payment step's) ends the stream as a
+`data: {"error":…}` event, with no `[DONE]`. The stream's `[DONE]` is written
+once AgentPay has the hash. A stream the gateway breaks off ends with an
+`upstream_error` event.
 
 Also served, as the gateway serves them on its TEE-only host, without
 credentials: `GET /v1/models`, `/v1/aci/attestation`, `/v1/aci/sessions`,
@@ -58,8 +73,12 @@ receipts only to the calling key); any other id is not found.
 | `CONTROL_URL`, `CONTROL_TOKEN` | required | The control plane, as the gateway calls it. |
 | `X402_RESULTS_DIR` | `/data/results` | The results volume, on the CVM's encrypted disk. |
 | `X402_RESULT_TTL` | `1h` | How long answers are kept for retries (at least `1m`). |
-| `X402_MAX_BODY_BYTES` | `1048576` | Largest request body. |
+| `X402_MAX_BODY_BYTES` | `1048576` | Largest request body (at most 2 MiB, the SDK's binding limit). |
 | `X402_DEFAULT_MAX_TOKENS` | `1024` | Output bound of a request that sets none; the control plane's `OUTPUT_RESERVE_TOKENS`. |
+| `X402_MAX_OUTPUT_TOKENS` | `16384` | Highest `max_tokens` (at most `32768`): an answer must fit the SDK's 8 MB result limit, a stream's events included. |
+| `AGENTPAY_BASE_URL` | unset | AgentPay's API. All three `AGENTPAY_*` or none (payments off: 503). |
+| `AGENTPAY_SERVICE_ID` | unset | The AgentPay service of the paid chat completions (per-request pricing, DIGEST fulfilment). |
+| `AGENTPAY_PROVIDER_API_KEY` | unset | Secret: the provider project's API key. |
 
 ## Privacy
 
