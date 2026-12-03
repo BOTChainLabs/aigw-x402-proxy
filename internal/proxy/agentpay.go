@@ -269,7 +269,9 @@ func (p *AgentPay) describe(err error) payError {
 	// An SDKError's text is its code: the cause says what happened. Neither
 	// carries the payment or the request.
 	p.log.Warn("x402: payment step", "code", string(sdk.Code), "retryable", sdk.Retryable, "cause", fmt.Sprint(sdk.Cause))
-	code := strings.ToLower(string(sdk.Code))
+	// AgentPay's codes as AgentPay names them: its payers act on them
+	// (QUOTE_EXPIRED: quote again).
+	code := string(sdk.Code)
 	switch sdk.Code {
 	case agentpay.CodePaymentSignatureInvalid, agentpay.CodeAgentAuthMetadataInvalid, agentpay.CodePaymentProfileUnsupported,
 		agentpay.CodeQuoteExpired, agentpay.CodeQuoteNotFound, agentpay.CodeQuoteAlreadyConsumed,

@@ -55,6 +55,10 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/models/openai/gpt-oss-120b" && r.URL.Query().Get("tee") == "true":
 		io.WriteString(w, `{"id":"openai/gpt-oss-120b","context_length":131072,"max_output_length":4096,`+
 			`"pricing":{"prompt":"0.000000165","completion":"0.00000066"}}`)
+	case r.URL.Path == "/models/test/small-context" && r.URL.Query().Get("tee") == "true":
+		// A model whose context, not its output limit, bounds max_tokens.
+		io.WriteString(w, `{"id":"test/small-context","context_length":1300,"max_output_length":32768,`+
+			`"pricing":{"prompt":"0.000000165","completion":"0.00000066"}}`)
 	case r.URL.Path == "/models/qwen/qwen3-embedding-8b" && r.URL.Query().Get("tee") == "true":
 		// As the control plane lists an embedding model: a TEE model too.
 		io.WriteString(w, `{"id":"qwen/qwen3-embedding-8b","context_length":32768,"max_output_length":32768,`+
@@ -436,15 +440,20 @@ func TestResultReportRetries(t *testing.T) {
 	}
 }
 
-// Receipts: only those this proxy handed out, fetched with the x402 key.
+// Receipts: only those this proxy handed out, by receipt id or by the
+// answer's id (a stream's only handle), fetched with the x402 key.
 func TestReceipts(t *testing.T) {
 	r := newRig(t, func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == "/v1/aci/receipts/rcpt-00aa" {
+		if id, ok := strings.CutPrefix(req.URL.Path, "/v1/aci/receipts/"); ok && (id == "rcpt-00aa" || id == "rcpt-00bb") {
 			if req.Header.Get("Authorization") != "Bearer "+x402Key {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			io.WriteString(w, `{"receipt_id":"rcpt-00aa"}`)
+			io.WriteString(w, `{"receipt_id":"`+id+`"}`)
+			return
+		}
+		if strings.Contains(req.Header.Get("Accept"), "event-stream") || req.ContentLength > int64(len(chatBody)) {
+			sseAnswer(w, req)
 			return
 		}
 		jsonAnswer(w, req)
@@ -466,8 +475,18 @@ func TestReceipts(t *testing.T) {
 	if code, body := get("/v1/aci/receipts/rcpt-00aa"); code != 200 || !strings.Contains(body, "rcpt-00aa") {
 		t.Fatalf("after the call: %d %s", code, body)
 	}
-	if code, _ := get("/v1/aci/receipts/rcpt-other"); code != 404 {
-		t.Fatalf("someone else's: %d", code)
+	if code, body := get("/v1/aci/receipts/req_json"); code != 200 || !strings.Contains(body, "rcpt-00aa") {
+		t.Fatalf("by the answer's id: %d %s", code, body)
+	}
+	for _, id := range []string{"rcpt-other", "req_other", "..", "rcpt-00aa%2F.."} {
+		if code, _ := get("/v1/aci/receipts/" + id); code != 404 {
+			t.Fatalf("%s: %d", id, code)
+		}
+	}
+	resp = r.post(t, streamBody)
+	readStream(t, resp)
+	if code, body := get("/v1/aci/receipts/req_sse"); code != 200 || !strings.Contains(body, "rcpt-00bb") {
+		t.Fatalf("a stream's, by its answer's id: %d %s", code, body)
 	}
 }
 
@@ -687,5 +706,24 @@ func TestChatClientStopsReading(t *testing.T) {
 	}
 	if out := r.payer.outcome(t, 0); out.Result != "interrupted" || out.GatewayID != "req_slow" {
 		t.Fatalf("outcome %s %q", out.Result, out.GatewayID)
+	}
+}
+
+// A receipt is served for an hour, by either id; then neither is known.
+func TestReceiptsExpire(t *testing.T) {
+	now := time.Now()
+	rc := &receipts{ttl: time.Hour, ids: map[string]handed{}, now: func() time.Time { return now }}
+	rc.remember("rcpt-1", "req_1")
+	rc.remember("rcpt-2", "")
+	for id, want := range map[string]string{"rcpt-1": "rcpt-1", "req_1": "rcpt-1", "rcpt-2": "rcpt-2", "": "", "req_2": ""} {
+		if got, ok := rc.lookup(id); got != want || ok != (want != "") {
+			t.Fatalf("%q: %q %v", id, got, ok)
+		}
+	}
+	now = now.Add(time.Hour)
+	for _, id := range []string{"rcpt-1", "req_1", "rcpt-2"} {
+		if _, ok := rc.lookup(id); ok {
+			t.Fatalf("%s after an hour", id)
+		}
 	}
 }

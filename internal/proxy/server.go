@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -41,7 +42,7 @@ type Server struct {
 
 func NewServer(bg context.Context, cfg *Config, control *Control, gateway *Gateway, pay Payer, log *slog.Logger) *Server {
 	return &Server{cfg: cfg, control: control, gateway: gateway, pay: pay, log: log, bg: bg,
-		receipts: &receipts{ttl: time.Hour, ids: map[string]time.Time{}, now: time.Now}}
+		receipts: &receipts{ttl: time.Hour, ids: map[string]handed{}, now: time.Now}}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -89,10 +90,21 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The answer must fit the SDK's result limit (8 MB, a stream's events
-	// included), so the output is bounded below the model's own limit too.
+	// included), so the output is bounded below the model's own limit too;
+	// and the context must hold the quote's input bound with it. Fit only
+	// lowers max_tokens, so the body (and the bound) does not grow after.
 	limit := s.cfg.MaxOutputTokens
 	if m.MaxOutputLength > 0 && m.MaxOutputLength < limit {
 		limit = m.MaxOutputLength
+	}
+	if m.ContextLength > 0 {
+		left := m.ContextLength - (int64(len(c.Body)) + templateTokens)
+		if left < 1 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf(
+				"The request is too long for this model's context of %d tokens (its bytes, plus 256, are counted as tokens)", m.ContextLength))
+			return
+		}
+		limit = min(limit, left)
 	}
 	if err := c.Fit(limit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -141,7 +153,7 @@ func (s *Server) fulfil(ctx context.Context, w http.ResponseWriter, c *Chat, ord
 		out.Result = "error"
 	}
 	if out.ReceiptID != "" {
-		s.receipts.remember(out.ReceiptID)
+		s.receipts.remember(out.ReceiptID, out.GatewayID)
 	}
 	s.log.Info("x402: answered", "order", orderID, "model", c.Model, "stream", c.Stream, "status", out.Status,
 		"result", out.Result, "request", out.GatewayID, "truncated", out.Truncated, "ms", time.Since(start).Milliseconds())
@@ -177,48 +189,69 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 }
 
 // receipt serves the gateway's receipt of a call this proxy made: the
-// gateway gives it only to the caller's API key, the x402 one. Receipt ids
-// are 96 random bits and only the payer got theirs, so knowing one is the
-// proof of being its payer; ids this proxy did not hand out are not found.
+// gateway gives it only to the caller's API key, the x402 one. The id is the
+// receipt's (X-Receipt-Id) or the answer's own ("id", req_…): a stream
+// carries no X-Receipt-Id, as the SDK sends its headers before the gateway
+// answers. Receipt ids are 96 random bits, answer ids 128, and only the
+// payer got theirs, so knowing one is the proof of being its payer; ids
+// this proxy did not hand out are not found.
 func (s *Server) receipt(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if validID(id) == "" || !s.receipts.known(id) {
+	id, ok := s.receipts.lookup(validID(r.PathValue("id")))
+	if !ok {
 		writeError(w, http.StatusNotFound, "not_found", "Receipt not found")
 		return
 	}
 	s.gateway.get(w, r, "/v1/aci/receipts/"+id, true)
 }
 
-// receipts are the receipt ids this proxy handed out, kept as long as the
-// gateway keeps the receipts (an hour). Lost on a restart: the receipts of
-// earlier calls are then not served.
+// receipts are the receipts of the calls this proxy made, by receipt id and
+// by answer id, kept as long as the gateway keeps the receipts (an hour).
+// Lost on a restart: the receipts of earlier calls are then not served.
 type receipts struct {
 	mu  sync.Mutex
 	ttl time.Duration
-	ids map[string]time.Time
+	ids map[string]handed
 	now func() time.Time
 	// adds counts ids remembered, to sweep the expired every 1024.
 	adds int
 }
 
-func (rc *receipts) remember(id string) {
+// handed is a receipt id handed out, and when.
+type handed struct {
+	receipt string
+	at      time.Time
+}
+
+// remember keeps a call's receipt id, under itself and under the answer's
+// id (none: "").
+func (rc *receipts) remember(receiptID, answerID string) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	now := rc.now()
-	rc.ids[id] = now
+	rc.ids[receiptID] = handed{receiptID, now}
+	if answerID != "" {
+		rc.ids[answerID] = handed{receiptID, now}
+	}
 	// Swept as it goes: about an hour's calls are kept.
 	if rc.adds++; rc.adds%1024 == 0 {
-		for k, at := range rc.ids {
-			if now.Sub(at) >= rc.ttl {
+		for k, h := range rc.ids {
+			if now.Sub(h.at) >= rc.ttl {
 				delete(rc.ids, k)
 			}
 		}
 	}
 }
 
-func (rc *receipts) known(id string) bool {
+// lookup is the receipt id of a receipt or answer id handed out.
+func (rc *receipts) lookup(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	at, ok := rc.ids[id]
-	return ok && rc.now().Sub(at) < rc.ttl
+	h, ok := rc.ids[id]
+	if !ok || rc.now().Sub(h.at) >= rc.ttl {
+		return "", false
+	}
+	return h.receipt, true
 }

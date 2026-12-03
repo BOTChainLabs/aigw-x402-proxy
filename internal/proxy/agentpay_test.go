@@ -444,9 +444,12 @@ func TestAgentPayOrderNotRecorded(t *testing.T) {
 	r.control.noOrders = true
 	r.control.mu.Unlock()
 	resp := r.pay(t, chatBody, payment)
+	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("%d %v", resp.StatusCode, resp.Header)
+	// AgentPay's code as AgentPay names it (its payers act on them).
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" ||
+		!strings.Contains(string(body), `"code":"AGENTPAY_UNAVAILABLE"`) {
+		t.Fatalf("%d %v %s", resp.StatusCode, resp.Header, body)
 	}
 	if _, s, _, _ := r.ap.count(); s != 0 || r.gatewayCalls() != 0 {
 		t.Fatalf("settled %d, gateway %d", s, r.gatewayCalls())
@@ -563,5 +566,40 @@ func TestOutputCap(t *testing.T) {
 	resp.Body.Close()
 	if q := r.payer.quote(t, 0); q.OutputMax != 2000 {
 		t.Fatalf("output max %d", q.OutputMax)
+	}
+}
+
+// The context holds the quote's input bound (bytes + 256) and max_tokens:
+// above what is left is refused before any payment, one left out is
+// lowered to it, and a body that leaves nothing is refused.
+func TestContextBudget(t *testing.T) {
+	anyBound := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"req_ctx","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":9,"completion_tokens":1}}`)
+	}
+	r := newRigPaying(t, anyBound, func(r *rig, _ *Control, _ *slog.Logger) Payer { return r.payer }, nil)
+	ask := func(body string) (int, string) {
+		resp := r.post(t, body)
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, string(b)
+	}
+	small := `{"model":"test/small-context","messages":[{"role":"user","content":"hi"}]`
+	if code, body := ask(small + `,"max_tokens":1000}`); code != 400 || !strings.Contains(body, "limit of") {
+		t.Fatalf("above what is left: %d %s", code, body)
+	}
+	if code, body := ask(small + `}`); code != 200 {
+		t.Fatalf("unbounded: %d %s", code, body)
+	}
+	q := r.payer.quote(t, 0)
+	if q.OutputMax >= 1024 || q.OutputMax < 900 || q.InputMax+q.OutputMax > 1300 {
+		t.Fatalf("input %d + output %d in a context of 1300", q.InputMax, q.OutputMax)
+	}
+	long := `{"model":"test/small-context","messages":[{"role":"user","content":"` + strings.Repeat("a", 1100) + `"}]}`
+	if code, body := ask(long); code != 400 || !strings.Contains(body, "too long") {
+		t.Fatalf("too long: %d %s", code, body)
+	}
+	if n := len(r.payer.quotes); n != 1 {
+		t.Fatalf("%d quotes", n)
 	}
 }

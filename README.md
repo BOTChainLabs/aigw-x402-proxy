@@ -16,9 +16,10 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
 ## A call
 
 1. `POST /v1/chat/completions`. The proxy checks the request (text messages
-   only, no tools, `n` 1, `max_tokens` within the model's limit and
-   `X402_MAX_OUTPUT_TOKENS`, body at most `X402_MAX_BODY_BYTES`) and reads
-   the model's prices from the control plane (`GET /models/{id}?tee=true`). It refuses anything else before a payment:
+   only, no tools, `n` 1, `max_tokens` within the model's limit,
+   `X402_MAX_OUTPUT_TOKENS` and the context left after the input bound
+   below, body at most `X402_MAX_BODY_BYTES`) and reads the model's prices
+   and limits from the control plane (`GET /models/{id}?tee=true`). It refuses anything else before a payment:
    400, 404 for a model the TEE host does not serve, 413, or 503 when prices
    cannot be read.
 2. It quotes the most the call can cost: input bound = body bytes + 256,
@@ -50,8 +51,9 @@ quotes and hash-only fulfilment). Without the `AGENTPAY_*` settings,
 `POST /v1/chat/completions` answers 503 and nothing is charged.
 
 Streams: the SDK sends `200`, the event-stream headers and `PAYMENT-RESPONSE`
-before the gateway answers, so a stream carries no `X-Receipt-Id`, and an
-error after that (the gateway's, or the payment step's) ends the stream as a
+before the gateway answers, so a stream carries no `X-Receipt-Id` (its
+receipt is fetched by the answer's `id`, below), and an error after that
+(the gateway's, or the payment step's) ends the stream as a
 `data: {"error":…}` event, with no `[DONE]`. The stream's `[DONE]` is written
 once AgentPay has the hash. A stream the gateway breaks off ends with an
 `upstream_error` event.
@@ -59,8 +61,14 @@ once AgentPay has the hash. A stream the gateway breaks off ends with an
 Also served, as the gateway serves them on its TEE-only host, without
 credentials: `GET /v1/models`, `/v1/aci/attestation`, `/v1/aci/sessions`,
 `/v1/aci/sessions/{id}`. `GET /v1/aci/receipts/{id}` serves the gateway's
-receipt of a call this proxy made in the last hour (the gateway gives
-receipts only to the calling key); any other id is not found.
+receipt of a call this proxy made in the last hour, by its receipt id
+(`X-Receipt-Id`) or by the answer's `id` (`req_…`, a stream's only handle);
+the gateway gives receipts only to the calling key, so any other id is not
+found.
+
+Payment errors carry AgentPay's codes as AgentPay names them
+(`QUOTE_EXPIRED`, `AGENTPAY_UNAVAILABLE`, …), which its payers act on; the
+proxy's own are lower case (`price_changed`, `order_closed`).
 
 ## Configuration
 
