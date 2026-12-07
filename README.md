@@ -20,8 +20,9 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
    `X402_MAX_OUTPUT_TOKENS` and the context left after the input bound
    below, body at most `X402_MAX_BODY_BYTES`) and reads the model's prices
    and limits from the control plane (`GET /models/{id}?tee=true`). It refuses anything else before a payment:
-   400, 404 for a model the TEE host does not serve, 413, or 503 when prices
-   cannot be read.
+   400, 404 for a model the TEE host does not serve or whose output is not
+   text (embedding and decision models), 413, or 503 when prices cannot be
+   read.
 2. It quotes the most the call can cost: input bound = body bytes + 256,
    output bound = `max_tokens` (1024 when unset; `max_tokens` and
    `max_completion_tokens` become one `max_tokens`, the smaller), amount =
@@ -31,8 +32,9 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
 3. With a payment (`PAYMENT-SIGNATURE` and `X-AgentPay-Quote-Id`): signed for
    another amount than the request costs now (the prices changed), 409 and
    nothing is taken. Else AgentPay prepares the order, the proxy records it
-   with the control plane (`POST /x402/orders`; 503 and no charge if that
-   fails), and only then AgentPay settles it. Still settling: 202 with
+   with the control plane (`POST /x402/orders`; if that fails, no charge:
+   503 to send the same payment again, or 409 `order_refused`, not to, when
+   the control plane refuses the order), and only then AgentPay settles it. Still settling: 202 with
    `Retry-After`, to send the same payment again.
 4. Paid, the proxy claims the order with the control plane (once per order:
    409 if it was answered or refunded in full before) and calls the gateway

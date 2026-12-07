@@ -38,9 +38,10 @@ type fakeControl struct {
 	started map[string]bool
 	down    bool
 	// orders are the orders recorded (POST /x402/orders); refused with 503
-	// while noOrders.
-	orders   map[string]Order
-	noOrders bool
+	// while noOrders, and with 400 (for good) while refuseOrders.
+	orders       map[string]Order
+	noOrders     bool
+	refuseOrders bool
 }
 
 func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +64,10 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// As the control plane lists an embedding model: a TEE model too.
 		io.WriteString(w, `{"id":"qwen/qwen3-embedding-8b","context_length":32768,"max_output_length":32768,`+
 			`"input_modalities":["text"],"output_modalities":["embeddings"],"pricing":{"prompt":"0.000000012","completion":"0"}}`)
+	case r.URL.Path == "/models/jaredpalmer/kev-4b" && r.URL.Query().Get("tee") == "true":
+		// A decision model (/v1/systemone): a TEE model, not a chat model.
+		io.WriteString(w, `{"id":"jaredpalmer/kev-4b","context_length":32768,"max_output_length":32768,`+
+			`"input_modalities":["text"],"output_modalities":["decisions"],"pricing":{"prompt":"0.00000001","completion":"0.00000001"}}`)
 	case strings.HasPrefix(r.URL.Path, "/models/"):
 		w.WriteHeader(http.StatusNotFound)
 	case r.Method == http.MethodPost && r.URL.Path == "/x402/orders":
@@ -70,6 +75,11 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&o)
 		if f.noOrders {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if f.refuseOrders {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"model is not a TEE chat model of the catalog"}`)
 			return
 		}
 		if f.orders == nil {
@@ -399,6 +409,7 @@ func TestChatRefusedBeforePayment(t *testing.T) {
 		"invalid":           {`{"model":"openai/gpt-oss-120b","messages":[]}`, 400},
 		"unknown model":     {`{"model":"no/such","messages":[{"role":"user","content":"hi"}]}`, 404},
 		"embedding model":   {`{"model":"qwen/qwen3-embedding-8b","messages":[{"role":"user","content":"hi"}]}`, 404},
+		"decision model":    {`{"model":"jaredpalmer/kev-4b","messages":[{"role":"user","content":"hi"}]}`, 404},
 		"above model limit": {`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}],"max_tokens":5000}`, 400},
 		"too large":         {`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"` + strings.Repeat("a", 1<<20) + `"}]}`, 413},
 	} {

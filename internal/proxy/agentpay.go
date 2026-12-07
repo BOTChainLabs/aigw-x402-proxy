@@ -128,8 +128,10 @@ func (o recordingOrders) Settle(ctx context.Context, in agentpay.SettlePaymentOr
 		return agentpay.SettlementResult{}, errors.New("x402: no order to record")
 	}
 	if err := o.control.CreateOrder(ctx, p.quote.Order(in.PaymentOrderID, p.chainID, p.asset)); err != nil {
-		// Not settled: the same payment can be sent again.
-		return agentpay.SettlementResult{}, &agentpay.SDKError{Code: agentpay.CodeAgentPayUnavailable, Retryable: true,
+		// Not settled. Unless the control plane refused the order
+		// (errFinal, which describe tells), the same payment can be sent
+		// again.
+		return agentpay.SettlementResult{}, &agentpay.SDKError{Code: agentpay.CodeAgentPayUnavailable, Retryable: !errors.Is(err, errFinal),
 			Cause: fmt.Errorf("x402: record order %s: %w", in.PaymentOrderID, err)}
 	}
 	return o.orderClient.Settle(ctx, in)
@@ -264,6 +266,11 @@ func (p *AgentPay) describe(err error) payError {
 				"This payment's order is closed: it was answered, or refunded in full. For a new answer, send the request again without this payment, for a new quote", false}
 		}
 		return payError{http.StatusServiceUnavailable, "service_unavailable", "The request could not be started; send it again with the same payment", true}
+	}
+	if errors.Is(err, errFinal) {
+		// The control plane refused the order (recordingOrders.Settle).
+		p.log.Error("x402: order refused by the control plane; the payment was not taken", "err", err)
+		return payError{http.StatusConflict, "order_refused", "This request cannot be sold; the payment was not taken. Do not send it again with this payment", false}
 	}
 	sdk := sdkError(err)
 	// An SDKError's text is its code: the cause says what happened. Neither

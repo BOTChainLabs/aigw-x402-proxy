@@ -464,6 +464,26 @@ func TestAgentPayOrderNotRecorded(t *testing.T) {
 	}
 }
 
+// The control plane refuses the order for good (4xx): the payment is not
+// settled, and the client is told not to send it again.
+func TestAgentPayOrderRefused(t *testing.T) {
+	r := newPaidRig(t, jsonAnswer)
+	payment := sign(t, r.quote(t, chatBody), "08")
+	r.control.mu.Lock()
+	r.control.refuseOrders = true
+	r.control.mu.Unlock()
+	resp := r.pay(t, chatBody, payment)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || resp.Header.Get("Retry-After") != "" ||
+		!strings.Contains(string(body), `"code":"order_refused"`) || !strings.Contains(string(body), `"retryable":false`) {
+		t.Fatalf("%d %v %s", resp.StatusCode, resp.Header, body)
+	}
+	if _, s, _, _ := r.ap.count(); s != 0 || r.gatewayCalls() != 0 {
+		t.Fatalf("settled %d, gateway %d", s, r.gatewayCalls())
+	}
+}
+
 // A payment still settling: 202, nothing answered; sent again once
 // AgentPay has it (PAID, no settlement lease), it is answered.
 func TestAgentPayPending(t *testing.T) {

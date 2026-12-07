@@ -72,9 +72,11 @@ type Model struct {
 }
 
 // Model returns a TEE chat model: GET /models/{id}?tee=true, what the
-// gateway's TEE-only host lists. An embedding model (output "embeddings",
-// as the control plane's catalog tells them apart) is not found: a chat
-// completion of it would be paid for and fail.
+// gateway's TEE-only host lists. A model whose output is not text (an
+// embedding model, "embeddings"; a decision model, "decisions") is not
+// found: the control plane records orders only for chat models, so its
+// payment could not be taken. No output_modalities means text, as in the
+// control plane's catalog.
 func (c *Control) Model(ctx context.Context, id string) (*Model, error) {
 	u := c.base.JoinPath("models").String() + "/" + escapeModel(id) + "?tee=true"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -83,7 +85,7 @@ func (c *Control) Model(ctx context.Context, id string) (*Model, error) {
 	}
 	var m Model
 	status, err := c.do(req, &m)
-	if status == http.StatusNotFound || err == nil && slices.Contains(m.OutputModalities, "embeddings") {
+	if status == http.StatusNotFound || err == nil && len(m.OutputModalities) > 0 && !slices.Contains(m.OutputModalities, "text") {
 		return nil, ErrModelNotFound
 	}
 	if err != nil {
@@ -122,9 +124,14 @@ type Order struct {
 }
 
 // CreateOrder records an order. Only a nil error lets the payment be
-// settled: anything else, and the client gets a 503 and pays nothing.
+// settled: anything else, and the client pays nothing. errors.Is(err,
+// errFinal): the control plane refused the order (a 4xx other than 408 and
+// 429), and sending the same payment again gets the same answer.
 func (c *Control) CreateOrder(ctx context.Context, o Order) error {
-	_, err := c.post(ctx, "/x402/orders", o)
+	status, err := c.post(ctx, "/x402/orders", o)
+	if final(status) {
+		return fmt.Errorf("%w: %v", errFinal, err)
+	}
 	return err
 }
 
@@ -135,16 +142,22 @@ type Result struct {
 	HTTPStatus       int    `json:"http_status"`
 }
 
-// errFinal is a result report no retry changes: the order is unknown (404)
-// or settled, or has another result (409).
+// errFinal is an answer of the control plane no retry changes: an order it
+// refused, a result report of an order unknown (404) or settled, or with
+// another result (409).
 var errFinal = errors.New("final")
 
-// reportOnce sends a result once. A 4xx other than 408 and 429 is final: a
-// retry gets the same answer (404 unknown order, 409 another result or
-// settled, 400 or 401 a bug or a wrong token, which a person fixes).
+// final reports whether a control plane status is final: a 4xx other than
+// 408 and 429, which a retry gets again (400 or 401 is a bug or a wrong
+// token, which a person fixes).
+func final(status int) bool {
+	return status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
+}
+
+// reportOnce sends a result once; a final status ends its retries.
 func (c *Control) reportOnce(ctx context.Context, orderID string, r Result) error {
 	status, err := c.post(ctx, "/x402/orders/"+url.PathEscape(orderID)+"/result", r)
-	if status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+	if final(status) {
 		return fmt.Errorf("%w: %v", errFinal, err)
 	}
 	return err
