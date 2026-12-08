@@ -99,6 +99,57 @@ func ParseChat(body []byte, defaultMax int64) (*Chat, error) {
 	return c, nil
 }
 
+// Verify sets the request's provider.aci_verified for its model. A TEE
+// model gets true, whatever the client sent (under any spelling), so the
+// gateway serves it only from TEE upstreams it has verified: x402 sold only
+// TEE models on a TEE-only host before, and keeps that guarantee for them. A
+// model that is not a TEE model is refused with aci_verified true, which the
+// control plane would refuse after the payment. The provider object, if
+// any, must be an object; it is re-encoded, so it reaches the gateway
+// without duplicate keys.
+func (c *Chat) Verify(tee bool) error {
+	var req map[string]json.RawMessage
+	if err := json.Unmarshal(c.Body, &req); err != nil {
+		return err
+	}
+	raw, ok := req["provider"]
+	if (!ok || isNull(raw)) && !tee {
+		return nil
+	}
+	prov := map[string]json.RawMessage{}
+	if ok && !isNull(raw) {
+		if err := json.Unmarshal(raw, &prov); err != nil || prov == nil {
+			return badRequest("provider must be an object")
+		}
+	}
+	for k, v := range prov {
+		if !strings.EqualFold(k, "aci_verified") {
+			continue
+		}
+		var on *bool
+		if err := json.Unmarshal(v, &on); err != nil {
+			return badRequest("provider.aci_verified must be true or false")
+		}
+		if tee {
+			delete(prov, k)
+		} else if on != nil && *on {
+			return badRequest("remove provider.aci_verified: " + c.Model + " is not a TEE model")
+		}
+	}
+	if tee {
+		prov["aci_verified"] = json.RawMessage("true")
+	}
+	b, err := json.Marshal(prov)
+	if err != nil {
+		return badRequest("provider could not be re-encoded")
+	}
+	req["provider"] = b
+	if c.Body, err = json.Marshal(req); err != nil {
+		return badRequest("the body could not be re-encoded")
+	}
+	return nil
+}
+
 // Fit checks the request against the model's output limit (0: none known).
 // A request that set no bound is given the default, or the model's limit
 // when that is lower.

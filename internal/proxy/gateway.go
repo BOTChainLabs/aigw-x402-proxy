@@ -16,7 +16,7 @@ import (
 )
 
 // Gateway forwards to the AI Gateway inside the CVM, as the x402 account,
-// on the TEE-only host.
+// on the gateway's host.
 type Gateway struct {
 	base *url.URL
 	host string
@@ -239,19 +239,20 @@ func unreachable(w http.ResponseWriter) Outcome {
 	return Outcome{Status: http.StatusBadGateway, Result: "error"}
 }
 
-// request builds a call to the gateway: its address, the TEE-only host.
+// request builds a call to the gateway: its address, its host.
 func (g *Gateway) request(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, g.base.String()+path, body)
 	if err != nil {
 		return nil, err
 	}
-	// The gateway decides TEE-only routing by this Host: never the client's.
+	// The gateway routes by this Host (a TEE-only domain finds only TEE
+	// models): never the client's.
 	req.Host = g.host
 	return req, nil
 }
 
 // Pass forwards a public GET (models, attestation, sessions) as it is: no
-// credentials, the TEE-only host, the answer copied back.
+// credentials, the gateway's host, the answer copied back.
 func (g *Gateway) Pass(w http.ResponseWriter, r *http.Request, path string) {
 	g.get(w, r, path, false)
 }

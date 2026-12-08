@@ -27,7 +27,8 @@ const (
 	streamBody = `{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}],"max_tokens":100,"stream":true}`
 )
 
-// fakeControl is the control plane: one TEE model, and the results reported.
+// fakeControl is the control plane: TEE chat models, a normal one, models
+// that are not chat models, and the results reported.
 type fakeControl struct {
 	mu      sync.Mutex
 	results map[string]Result
@@ -53,18 +54,23 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
-	case r.URL.Path == "/models/openai/gpt-oss-120b" && r.URL.Query().Get("tee") == "true":
+	case r.URL.Path == "/models/openai/gpt-oss-120b":
 		io.WriteString(w, `{"id":"openai/gpt-oss-120b","context_length":131072,"max_output_length":4096,`+
-			`"pricing":{"prompt":"0.000000165","completion":"0.00000066"}}`)
-	case r.URL.Path == "/models/test/small-context" && r.URL.Query().Get("tee") == "true":
-		// A model whose context, not its output limit, bounds max_tokens.
+			`"pricing":{"prompt":"0.000000165","completion":"0.00000066"},"tee":true}`)
+	case r.URL.Path == "/models/pearl/glm-5.3":
+		// A normal model: no aci_verified.
+		io.WriteString(w, `{"id":"pearl/glm-5.3","context_length":131072,"max_output_length":4096,`+
+			`"pricing":{"prompt":"0.0000005","completion":"0.0000015"},"tee":false}`)
+	case r.URL.Path == "/models/test/small-context":
+		// A model whose context, not its output limit, bounds max_tokens;
+		// listed without tee, as a control plane before it: a TEE model.
 		io.WriteString(w, `{"id":"test/small-context","context_length":1300,"max_output_length":32768,`+
 			`"pricing":{"prompt":"0.000000165","completion":"0.00000066"}}`)
-	case r.URL.Path == "/models/qwen/qwen3-embedding-8b" && r.URL.Query().Get("tee") == "true":
+	case r.URL.Path == "/models/qwen/qwen3-embedding-8b":
 		// As the control plane lists an embedding model: a TEE model too.
 		io.WriteString(w, `{"id":"qwen/qwen3-embedding-8b","context_length":32768,"max_output_length":32768,`+
 			`"input_modalities":["text"],"output_modalities":["embeddings"],"pricing":{"prompt":"0.000000012","completion":"0"}}`)
-	case r.URL.Path == "/models/jaredpalmer/kev-4b" && r.URL.Query().Get("tee") == "true":
+	case r.URL.Path == "/models/jaredpalmer/kev-4b":
 		// A decision model (/v1/systemone): a TEE model, not a chat model.
 		io.WriteString(w, `{"id":"jaredpalmer/kev-4b","context_length":32768,"max_output_length":32768,`+
 			`"input_modalities":["text"],"output_modalities":["decisions"],"pricing":{"prompt":"0.00000001","completion":"0.00000001"}}`)
@@ -79,7 +85,7 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if f.refuseOrders {
 			w.WriteHeader(http.StatusBadRequest)
-			io.WriteString(w, `{"error":"model is not a TEE chat model of the catalog"}`)
+			io.WriteString(w, `{"error":"model is not a chat model of the catalog"}`)
 			return
 		}
 		if f.orders == nil {
@@ -145,7 +151,7 @@ type fakeGateway struct {
 
 func (g *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Host != teeHost {
-		g.t.Errorf("gateway called with Host %q: x402 must only reach TEE upstreams", r.Host)
+		g.t.Errorf("gateway called with Host %q, not GATEWAY_HOST", r.Host)
 	}
 	if strings.Contains(r.Header.Get("Authorization"), "client") || r.Header.Get("Payment-Signature") != "" {
 		g.t.Errorf("client credentials reached the gateway: %v", r.Header)
@@ -312,6 +318,65 @@ func TestChatJSON(t *testing.T) {
 	}
 }
 
+// A TEE model's request reaches the gateway with provider.aci_verified on,
+// the client's other preferences kept, and is quoted for that body; a normal
+// model's goes as the client sent it. The model is read without ?tee=true:
+// normal models are sold too.
+func TestChatACIVerified(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	r := newRig(t, func(w http.ResponseWriter, req *http.Request) {
+		b, _ := io.ReadAll(req.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"req_json","choices":[{"message":{"content":"hello"}}]}`)
+	}, true)
+	for i, c := range []struct{ body, provider string }{
+		// TEE, with the client's own false replaced, any spelling.
+		{`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}],"provider":{"only":["phala"],"ACI_VERIFIED":false,"aci_verified":false}}`,
+			`{"aci_verified":true,"only":["phala"]}`},
+		// No tee from the control plane: a TEE model.
+		{`{"model":"test/small-context","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`, `{"aci_verified":true}`},
+		// Normal: as sent, aci_verified false kept.
+		{`{"model":"pearl/glm-5.3","messages":[{"role":"user","content":"hi"}],"provider":{"aci_verified":false,"sort":"price"}}`,
+			`{"aci_verified":false,"sort":"price"}`},
+		{`{"model":"pearl/glm-5.3","messages":[{"role":"user","content":"hi"}]}`, ``},
+	} {
+		resp := r.post(t, c.body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%d: %d", i, resp.StatusCode)
+		}
+		mu.Lock()
+		sent := bodies[i]
+		mu.Unlock()
+		var got map[string]json.RawMessage
+		json.Unmarshal([]byte(sent), &got)
+		if string(got["provider"]) != c.provider {
+			t.Errorf("%d: provider %s, want %s", i, got["provider"], c.provider)
+		}
+		if q := r.payer.quote(t, i); q.InputMax != int64(len(sent))+templateTokens {
+			t.Errorf("%d: input bound %d for a body of %d bytes", i, q.InputMax, len(sent))
+		}
+		// The payment is bound to the body as the client sent it.
+		r.payer.mu.Lock()
+		bound := r.payer.bodies[i]
+		r.payer.mu.Unlock()
+		if bound != c.body {
+			t.Errorf("%d: payment bound to %s", i, bound)
+		}
+	}
+	r.control.mu.Lock()
+	defer r.control.mu.Unlock()
+	for _, p := range r.control.paths {
+		if strings.HasPrefix(p, "GET /models/") && strings.Contains(p, "?") {
+			t.Errorf("model read with a query: %s", p)
+		}
+	}
+}
+
 // The gateway's error is the client's, without the payment's header, and
 // reported as an error: refunded in full.
 func TestChatGatewayError(t *testing.T) {
@@ -406,12 +471,16 @@ func TestChatRefusedBeforePayment(t *testing.T) {
 		body string
 		code int
 	}{
-		"invalid":           {`{"model":"openai/gpt-oss-120b","messages":[]}`, 400},
-		"unknown model":     {`{"model":"no/such","messages":[{"role":"user","content":"hi"}]}`, 404},
-		"embedding model":   {`{"model":"qwen/qwen3-embedding-8b","messages":[{"role":"user","content":"hi"}]}`, 404},
-		"decision model":    {`{"model":"jaredpalmer/kev-4b","messages":[{"role":"user","content":"hi"}]}`, 404},
-		"above model limit": {`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}],"max_tokens":5000}`, 400},
-		"too large":         {`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"` + strings.Repeat("a", 1<<20) + `"}]}`, 413},
+		"invalid":                        {`{"model":"openai/gpt-oss-120b","messages":[]}`, 400},
+		"unknown model":                  {`{"model":"no/such","messages":[{"role":"user","content":"hi"}]}`, 404},
+		"embedding model":                {`{"model":"qwen/qwen3-embedding-8b","messages":[{"role":"user","content":"hi"}]}`, 404},
+		"decision model":                 {`{"model":"jaredpalmer/kev-4b","messages":[{"role":"user","content":"hi"}]}`, 404},
+		"above model limit":              {`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}],"max_tokens":5000}`, 400},
+		"aci_verified on a normal model": {`{"model":"pearl/glm-5.3","messages":[{"role":"user","content":"hi"}],"provider":{"aci_verified":true}}`, 400},
+		"aci_verified, any spelling":     {`{"model":"pearl/glm-5.3","messages":[{"role":"user","content":"hi"}],"provider":{"ACI_Verified":true}}`, 400},
+		"provider not an object":         {`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}],"provider":"phala"}`, 400},
+		"aci_verified not a boolean":     {`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}],"provider":{"aci_verified":"yes"}}`, 400},
+		"too large":                      {`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"` + strings.Repeat("a", 1<<20) + `"}]}`, 413},
 	} {
 		resp := r.post(t, c.body)
 		resp.Body.Close()
@@ -463,7 +532,9 @@ func TestReceipts(t *testing.T) {
 			io.WriteString(w, `{"receipt_id":"`+id+`"}`)
 			return
 		}
-		if strings.Contains(req.Header.Get("Accept"), "event-stream") || req.ContentLength > int64(len(chatBody)) {
+		b, _ := io.ReadAll(req.Body)
+		req.Body = io.NopCloser(strings.NewReader(string(b)))
+		if strings.Contains(req.Header.Get("Accept"), "event-stream") || strings.Contains(string(b), `"stream":true`) {
 			sseAnswer(w, req)
 			return
 		}
@@ -501,7 +572,7 @@ func TestReceipts(t *testing.T) {
 	}
 }
 
-// Public reads go to the gateway as they are, on the TEE-only host, without
+// Public reads go to the gateway as they are, on the gateway's host, without
 // credentials; other paths are not served.
 func TestPassThrough(t *testing.T) {
 	r := newRig(t, func(w http.ResponseWriter, req *http.Request) {

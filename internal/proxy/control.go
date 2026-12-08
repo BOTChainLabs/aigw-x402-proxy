@@ -58,27 +58,34 @@ func (c *Control) StartOrder(ctx context.Context, orderID string) error {
 	return err
 }
 
-// ErrModelNotFound: the control plane has no such TEE chat model.
+// ErrModelNotFound: the control plane has no such chat model.
 var ErrModelNotFound = errors.New("model not found")
 
-// Model is a TEE model's prices (USD per token, as the control plane writes
-// them) and limits.
+// Model is a model's prices (USD per token, as the control plane writes
+// them), limits, and whether it runs only in TEEs.
 type Model struct {
 	ID               string            `json:"id"`
 	ContextLength    int64             `json:"context_length"`
 	MaxOutputLength  int64             `json:"max_output_length"`
 	OutputModalities []string          `json:"output_modalities"`
 	Pricing          map[string]string `json:"pricing"`
+	// TEE is the control plane's tee flag; nil, from a control plane that
+	// does not send it yet, means a TEE model, as every model was then.
+	TEE *bool `json:"tee"`
 }
 
-// Model returns a TEE chat model: GET /models/{id}?tee=true, what the
-// gateway's TEE-only host lists. A model whose output is not text (an
+// IsTEE reports whether the model runs only in TEEs: its requests then
+// carry aci_verified (Chat.Verify).
+func (m *Model) IsTEE() bool { return m.TEE == nil || *m.TEE }
+
+// Model returns a chat model, TEE or not: GET /models/{id}, what the
+// gateway lists. A model whose output is not text (an
 // embedding model, "embeddings"; a decision model, "decisions") is not
 // found: the control plane records orders only for chat models, so its
 // payment could not be taken. No output_modalities means text, as in the
 // control plane's catalog.
 func (c *Control) Model(ctx context.Context, id string) (*Model, error) {
-	u := c.base.JoinPath("models").String() + "/" + escapeModel(id) + "?tee=true"
+	u := c.base.JoinPath("models").String() + "/" + escapeModel(id)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err

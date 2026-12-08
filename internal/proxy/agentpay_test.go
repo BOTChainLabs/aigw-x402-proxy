@@ -269,9 +269,14 @@ func sum(b []byte) string {
 func TestAgentPayJSON(t *testing.T) {
 	r := newPaidRig(t, jsonAnswer)
 	terms := r.quote(t, chatBody)
-	// As NewQuote: the body's bytes plus the template's 256 at 165
-	// nanodollars, 100 output tokens at 660, in 1000-nanodollar units, up.
-	wantUnits := ((int64(len(chatBody))+256)*165 + 100*660 + 999) / 1000
+	// As NewQuote: the forwarded body's bytes (aci_verified added) plus the
+	// template's 256 at 165 nanodollars, 100 output tokens at 660, in
+	// 1000-nanodollar units, up.
+	c, err := ParseChat([]byte(chatBody), 1024)
+	if err != nil || c.Verify(true) != nil {
+		t.Fatal(err)
+	}
+	wantUnits := ((int64(len(c.Body))+256)*165 + 100*660 + 999) / 1000
 	if terms.Amount != strconv.FormatInt(wantUnits, 10) || terms.Network != "eip155:968" || terms.Asset != payAsset {
 		t.Fatalf("terms %+v, want amount %d", terms, wantUnits)
 	}

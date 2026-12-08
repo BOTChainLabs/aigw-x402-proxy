@@ -77,8 +77,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	// Prices and limits as the gateway's TEE-only host has them: a model it
-	// does not serve there is not found.
+	// Prices and limits as the gateway has them: a model it does not serve
+	// is not found.
 	m, err := s.control.Model(r.Context(), c.Model)
 	if errors.Is(err, ErrModelNotFound) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "Model not found")
@@ -87,6 +87,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Error("x402: read the model's prices", "model", c.Model, "err", err)
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "Pricing is unavailable; nothing was charged")
+		return
+	}
+	// Before the bounds: the body grows by aci_verified, and the quote's
+	// input bound is the body sent.
+	if err := c.Verify(m.IsTEE()); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 	// The answer must fit the SDK's result limit (8 MB, a stream's events

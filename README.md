@@ -6,7 +6,7 @@ gateway's Phala CVM, behind its own domain, and calls the gateway inside the
 CVM. Design: "AI Gateway 接入 AgentPay 实施方案 v0.2".
 
 ```
-agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private-ai-gateway ──▶ TEE models
+agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private-ai-gateway ──▶ models
                   (paid domain)        │  ▲               │
                                        │  │ prices        │ usage
                                        ▼  │               ▼
@@ -19,11 +19,17 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
    only, no tools, `n` 1, `max_tokens` within the model's limit,
    `X402_MAX_OUTPUT_TOKENS` and the context left after the input bound
    below, body at most `X402_MAX_BODY_BYTES`) and reads the model's prices
-   and limits from the control plane (`GET /models/{id}?tee=true`). It refuses anything else before a payment:
-   400, 404 for a model the TEE host does not serve or whose output is not
-   text (embedding and decision models), 413, or 503 when prices cannot be
-   read.
-2. It quotes the most the call can cost: input bound = body bytes + 256,
+   and limits from the control plane (`GET /models/{id}`), and whether it is
+   a TEE model (`tee`; a control plane that does not send it lists only TEE
+   models). A TEE model's request gets `provider.aci_verified: true`, the
+   client's own value replaced, so the gateway serves it only from TEE
+   upstreams it has verified; a normal model's is refused with
+   `aci_verified: true`. It refuses anything else before a payment: 400
+   (including a `provider` that is not an object), 404 for a model the
+   gateway does not serve or whose output is not text (embedding and
+   decision models), 413, or 503 when prices cannot be read.
+2. It quotes the most the call can cost: input bound = the forwarded body's
+   bytes + 256,
    output bound = `max_tokens` (1024 when unset; `max_tokens` and
    `max_completion_tokens` become one `max_tokens`, the smaller), amount =
    ceil((input bound × input price + output bound × output price) × 10^6)
@@ -39,7 +45,7 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
 4. Paid, the proxy claims the order with the control plane (once per order:
    409 if it was answered or refunded in full before) and calls the gateway
    with the x402 account's key and `Host: GATEWAY_HOST` (the gateway's
-   TEE-only domain: only verified TEE upstreams serve it). A JSON answer is
+   domain). A JSON answer is
    returned whole, with `PAYMENT-RESPONSE`; a stream is passed on as it comes.
    The answer is kept on the results volume, AgentPay gets its SHA-256 (never
    the answer), and the same payment sent again gets the kept answer.
@@ -60,7 +66,7 @@ receipt is fetched by the answer's `id`, below), and an error after that
 once AgentPay has the hash. A stream the gateway breaks off ends with an
 `upstream_error` event.
 
-Also served, as the gateway serves them on its TEE-only host, without
+Also served, as the gateway serves them on its host, without
 credentials: `GET /v1/models`, `/v1/aci/attestation`, `/v1/aci/sessions`,
 `/v1/aci/sessions/{id}`. `GET /v1/aci/receipts/{id}` serves the gateway's
 receipt of a call this proxy made in the last hour, by its receipt id
@@ -78,7 +84,7 @@ proxy's own are lower case (`price_changed`, `order_closed`).
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` (`0.0.0.0:8080` in the image) | Inside the CVM only; the ingress forwards the paid domain here. |
 | `GATEWAY_URL` | `http://private-ai-gateway:8086` | The gateway, inside the CVM. |
-| `GATEWAY_HOST` | `aigw-gateway.botchain.ai` | The Host every gateway call carries: the gateway's TEE-only domain. |
+| `GATEWAY_HOST` | `aigw-gateway.botchain.ai` | The Host every gateway call carries: the gateway's domain. |
 | `X402_GATEWAY_API_KEY` | required | Secret: the API key of the control plane's x402 account (`X402_ACCOUNT_ID`). |
 | `CONTROL_URL`, `CONTROL_TOKEN` | required | The control plane, as the gateway calls it. |
 | `X402_RESULTS_DIR` | `/data/results` | The results volume, on the CVM's encrypted disk. |

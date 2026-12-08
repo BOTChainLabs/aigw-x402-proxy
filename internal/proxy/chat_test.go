@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -117,5 +118,57 @@ func TestQuote(t *testing.T) {
 	// A free model would be signed for nothing: refused.
 	if _, err := NewQuote(&Chat{MaxTokens: 1}, &Model{ID: "m", Pricing: map[string]string{"prompt": "0", "completion": "0"}}); err == nil {
 		t.Error("a quote of nothing")
+	}
+}
+
+func TestChatVerify(t *testing.T) {
+	const msgs = `"messages":[{"role":"user","content":"hi"}]`
+	for _, c := range []struct {
+		name, provider string
+		tee            bool
+		want           string // the provider sent; "-" none; "!" refused
+	}{
+		{"TEE, none", ``, true, `{"aci_verified":true}`},
+		{"TEE, null", `,"provider":null`, true, `{"aci_verified":true}`},
+		{"TEE, client false", `,"provider":{"aci_verified":false,"order":["phala"]}`, true, `{"aci_verified":true,"order":["phala"]}`},
+		{"TEE, other spellings", `,"provider":{"Aci_Verified":false,"ACI_VERIFIED":null}`, true, `{"aci_verified":true}`},
+		{"TEE, duplicate keys", `,"provider":{"zdr":true,"zdr":false}`, true, `{"aci_verified":true,"zdr":false}`},
+		{"TEE, not an object", `,"provider":["phala"]`, true, "!"},
+		{"TEE, not a boolean", `,"provider":{"aci_verified":1}`, true, "!"},
+		{"normal, none", ``, false, "-"},
+		{"normal, null", `,"provider":null`, false, "-"},
+		{"normal, false kept", `,"provider":{"aci_verified":false}`, false, `{"aci_verified":false}`},
+		{"normal, null kept", `,"provider":{"aci_verified":null}`, false, `{"aci_verified":null}`},
+		{"normal, true", `,"provider":{"aci_verified":true}`, false, "!"},
+		{"normal, true in caps", `,"provider":{"ACI_VERIFIED":true}`, false, "!"},
+		{"normal, not an object", `,"provider":"phala"`, false, "!"},
+	} {
+		chat, err := ParseChat([]byte(`{"model":"a/b",`+msgs+c.provider+`}`), 1024)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		err = chat.Verify(c.tee)
+		var bad badRequest
+		if c.want == "!" {
+			if !errors.As(err, &bad) {
+				t.Errorf("%s: %v, want a 400", c.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		var req map[string]json.RawMessage
+		json.Unmarshal(chat.Body, &req)
+		got, ok := req["provider"]
+		if c.want == "-" && ok && !isNull(got) || c.want != "-" && string(got) != c.want {
+			t.Errorf("%s: provider %s, want %s", c.name, got, c.want)
+		}
+	}
+	// The refusal names the model.
+	chat, _ := ParseChat([]byte(`{"model":"pearl/glm-5.3",`+msgs+`,"provider":{"aci_verified":true}}`), 1024)
+	if err := chat.Verify(false); err == nil || err.Error() != "remove provider.aci_verified: pearl/glm-5.3 is not a TEE model" {
+		t.Fatalf("message: %v", err)
 	}
 }
