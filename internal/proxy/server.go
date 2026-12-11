@@ -91,8 +91,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "Pricing is unavailable; nothing was charged")
 		return
 	}
-	// Before the bounds: the body grows by aci_verified, and the quote's
-	// input bound is the body sent.
+	// Before the bounds: the body grows by the bound's field name and by
+	// aci_verified, and the quote's input bound is the body sent.
+	if err := c.UseParam(m.MaxTokensParam); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "The request body could not be re-encoded")
+		return
+	}
 	if err := c.Verify(m.IsTEE()); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return

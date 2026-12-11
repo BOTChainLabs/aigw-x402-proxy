@@ -31,7 +31,10 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
 2. It quotes the most the call can cost: input bound = the forwarded body's
    bytes + 256,
    output bound = `max_tokens` (1024 when unset; `max_tokens` and
-   `max_completion_tokens` become one `max_tokens`, the smaller), amount =
+   `max_completion_tokens` become one bound, the smaller, sent as
+   `max_tokens`, or as the model's `max_tokens_param` when the control plane
+   lists one: `max_completion_tokens` for OpenAI's newer models, which
+   refuse `max_tokens`; an unknown value is a 503), amount =
    ceil((input bound × input price + output bound × output price) × 10^6)
    USDT base units. Without `PAYMENT-SIGNATURE`, the answer is 402 with
    AgentPay's quote for that amount (`PAYMENT-REQUIRED`).

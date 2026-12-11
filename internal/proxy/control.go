@@ -72,6 +72,9 @@ type Model struct {
 	// TEE is the control plane's tee flag; nil, from a control plane that
 	// does not send it yet, means a TEE model, as every model was then.
 	TEE *bool `json:"tee"`
+	// MaxTokensParam is the field the model's upstream takes the output
+	// bound in: max_completion_tokens, or empty for max_tokens.
+	MaxTokensParam string `json:"max_tokens_param"`
 }
 
 // IsTEE reports whether the model runs only in TEEs: its requests then
@@ -100,6 +103,11 @@ func (c *Control) Model(ctx context.Context, id string) (*Model, error) {
 	}
 	if m.ID == "" || m.Pricing["prompt"] == "" || m.Pricing["completion"] == "" {
 		return nil, fmt.Errorf("control plane: model %s has no prices", id)
+	}
+	// A field the proxy does not know: its bound might not reach the
+	// upstream, so nothing is sold.
+	if m.MaxTokensParam != "" && m.MaxTokensParam != "max_completion_tokens" {
+		return nil, fmt.Errorf("control plane: model %s has max_tokens_param %q", id, m.MaxTokensParam)
 	}
 	return &m, nil
 }

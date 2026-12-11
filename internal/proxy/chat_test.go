@@ -88,6 +88,43 @@ func TestChatFit(t *testing.T) {
 	}
 }
 
+// A model whose upstream refuses max_tokens gets the one bound as
+// max_completion_tokens, whichever the client sent; lowered there too.
+func TestChatUseParam(t *testing.T) {
+	msgs := `"messages":[{"role":"user","content":"hi"}]`
+	fields := func(c *Chat) map[string]json.RawMessage {
+		var req map[string]json.RawMessage
+		json.Unmarshal(c.Body, &req)
+		return req
+	}
+	c, _ := ParseChat([]byte(`{"model":"m",`+msgs+`,"max_tokens":500,"max_completion_tokens":300}`), 1024)
+	if err := c.UseParam("max_completion_tokens"); err != nil {
+		t.Fatal(err)
+	}
+	if f := fields(c); string(f["max_completion_tokens"]) != "300" || f["max_tokens"] != nil || f["messages"] == nil {
+		t.Fatalf("sent %s", c.Body)
+	}
+	if err := c.Fit(200); err == nil || !strings.HasPrefix(err.Error(), "max_completion_tokens is above") {
+		t.Fatalf("above the limit: %v", err)
+	}
+	c, _ = ParseChat([]byte(`{"model":"m",`+msgs+`}`), 1024)
+	if err := c.UseParam("max_completion_tokens"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Fit(512); err != nil || c.MaxTokens != 512 {
+		t.Fatalf("default lowered: %v %d", err, c.MaxTokens)
+	}
+	if f := fields(c); string(f["max_completion_tokens"]) != "512" || f["max_tokens"] != nil {
+		t.Fatalf("lowered as %s", c.Body)
+	}
+	// None: max_tokens, as ParseChat wrote it.
+	c, _ = ParseChat([]byte(`{"model":"m",`+msgs+`,"max_completion_tokens":300}`), 1024)
+	before := string(c.Body)
+	if err := c.UseParam(""); err != nil || string(c.Body) != before || string(fields(c)["max_tokens"]) != "300" {
+		t.Fatalf("no param: %v %s", err, c.Body)
+	}
+}
+
 // The plan's example (实施方案 v0.2, 五): a 2,000-byte body, max_tokens
 // 1,000, gpt-oss-120b's prices: 1,033 units.
 func TestQuote(t *testing.T) {
