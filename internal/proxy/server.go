@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +29,7 @@ type Payer interface {
 type Fulfil func(ctx context.Context, w http.ResponseWriter, orderID string) Outcome
 
 // Server is the proxy's HTTP API: POST /v1/chat/completions, paid per
-// request, and the gateway's public reads.
+// request, the payer's order query, and the gateway's public reads.
 type Server struct {
 	cfg      *Config
 	control  *Control
@@ -54,6 +55,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/aci/sessions", func(w http.ResponseWriter, r *http.Request) { s.gateway.Pass(w, r, "/v1/aci/sessions") })
 	mux.HandleFunc("GET /v1/aci/sessions/{id}", s.session)
 	mux.HandleFunc("GET /v1/aci/receipts/{id}", s.receipt)
+	mux.HandleFunc("GET /v1/x402/orders/{id}", s.order)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "Pay-per-request calls serve POST /v1/chat/completions only")
 	})
@@ -208,6 +210,33 @@ func (s *Server) receipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.gateway.get(w, r, "/v1/aci/receipts/"+id, true)
+}
+
+// order answers a payer's order query: what was signed, charged and
+// refunded, and the refund's progress. The id is AgentPay's order id, which
+// the payer gets in PAYMENT-RESPONSE (and in the 202 while the payment
+// settles): a random UUID (ord_ and 32 hex digits) that only the payer,
+// AgentPay and we see, so knowing it is the proof of being the payer, as
+// with receipts. Nothing in the answer is secret from the payer.
+func (s *Server) order(w http.ResponseWriter, r *http.Request) {
+	id := validID(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusNotFound, "not_found", "Order not found")
+		return
+	}
+	o, err := s.control.GetOrder(r.Context(), id)
+	switch {
+	case errors.Is(err, ErrOrderNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "Order not found")
+		return
+	case err != nil:
+		s.log.Warn("x402: read an order for its query", "order", id, "err", err)
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "The order could not be read; try again later")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(o)
 }
 
 // receipts are the receipts of the calls this proxy made, by receipt id and

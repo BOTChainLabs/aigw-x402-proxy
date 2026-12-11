@@ -74,6 +74,16 @@ receipt of a call this proxy made in the last hour, by its receipt id
 the gateway gives receipts only to the calling key, so any other id is not
 found.
 
+`GET /v1/x402/orders/{payment_order_id}` is the payer's order query, by the
+order id in `PAYMENT-RESPONSE` (or the 202): the status (`CREATED`, `PAID`,
+`SETTLED`, `CLOSED`, `NEEDS_REVIEW`), the amount signed (`paid_units`) and,
+once settled, the charge (`charged_units`), the refund (`refund_units`) and
+the usage charged for, in the asset's base units as decimal strings (null
+until fixed); `refund` is the refund's progress (`PENDING` … `CONFIRMED`,
+`FAILED`) and its transaction, once Credits has it. The order id is a random
+UUID only the payer gets, so it is the credential, as receipt ids are. 404:
+no such order; 503: the control plane (or Credits) could not be read.
+
 Payment errors carry AgentPay's codes as AgentPay names them
 (`QUOTE_EXPIRED`, `AGENTPAY_UNAVAILABLE`, …), which its payers act on; the
 proxy's own are lower case (`price_changed`, `order_closed`).

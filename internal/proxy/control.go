@@ -142,6 +142,66 @@ func (c *Control) CreateOrder(ctx context.Context, o Order) error {
 	return err
 }
 
+// ErrOrderNotFound: the control plane has no such order.
+var ErrOrderNotFound = errors.New("order not found")
+
+// OrderView is an order as its payer sees it (GET /x402/orders/{id}): the
+// status (CREATED, PAID, SETTLED, CLOSED or NEEDS_REVIEW), what was signed
+// and, once settlement fixes them, what was charged and refunded and the
+// usage charged for. Amounts are the asset's base units, decimal strings
+// as in the quote. Refund is the refund's progress in Credits, once it has
+// one. Only these fields are passed on to the payer.
+type OrderView struct {
+	PaymentOrderID string       `json:"payment_order_id"`
+	Status         string       `json:"status"`
+	Model          string       `json:"model"`
+	ChainID        int64        `json:"chain_id"`
+	AssetAddress   string       `json:"asset_address"`
+	Payer          *string      `json:"payer"`
+	SettleTxHash   *string      `json:"settle_tx_hash"`
+	PaidUnits      string       `json:"paid_units"`
+	ChargedUnits   *string      `json:"charged_units"`
+	RefundUnits    *string      `json:"refund_units"`
+	Usage          *OrderUsage  `json:"usage"`
+	Refund         *OrderRefund `json:"refund"`
+	CreatedAt      time.Time    `json:"created_at"`
+	SettledAt      *time.Time   `json:"settled_at"`
+}
+
+// OrderUsage is the usage an order was charged for.
+type OrderUsage struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+	CachedTokens     int64 `json:"cached_tokens"`
+}
+
+// OrderRefund is a refund's progress: PENDING, BUILDING, SIGNED, SUBMITTED,
+// CONFIRMED or FAILED, and its transaction once signed.
+type OrderRefund struct {
+	Status string  `json:"status"`
+	TxHash *string `json:"tx_hash"`
+}
+
+// GetOrder reads an order for its payer's query.
+func (c *Control) GetOrder(ctx context.Context, id string) (*OrderView, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base.String()+"/x402/orders/"+url.PathEscape(id), nil)
+	if err != nil {
+		return nil, err
+	}
+	var o OrderView
+	status, err := c.do(req, &o)
+	if status == http.StatusNotFound {
+		return nil, ErrOrderNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if o.PaymentOrderID != id {
+		return nil, fmt.Errorf("control plane: asked for order %s, answered %q", id, o.PaymentOrderID)
+	}
+	return &o, nil
+}
+
 // Result is a request's outcome, as the control plane settles it.
 type Result struct {
 	GatewayRequestID string `json:"gateway_request_id,omitempty"`

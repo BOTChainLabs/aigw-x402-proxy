@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,9 @@ type fakeControl struct {
 	orders       map[string]Order
 	noOrders     bool
 	refuseOrders bool
+	// views answer the order query (GET /x402/orders/{id}), as JSON; 503
+	// while down.
+	views map[string]string
 }
 
 func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +107,17 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			f.started[id] = true
 			io.WriteString(w, `{}`)
+		}
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/x402/orders/"):
+		v, ok := f.views[strings.TrimPrefix(r.URL.Path, "/x402/orders/")]
+		switch {
+		case f.down:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case !ok:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"error":"no such order"}`)
+		default:
+			io.WriteString(w, v)
 		}
 	case strings.HasPrefix(r.URL.Path, "/x402/orders/") && strings.HasSuffix(r.URL.Path, "/result"):
 		if f.failing > 0 {
@@ -807,5 +822,67 @@ func TestReceiptsExpire(t *testing.T) {
 		if _, ok := rc.lookup(id); ok {
 			t.Fatalf("%s after an hour", id)
 		}
+	}
+}
+
+// The order query passes on the control plane's order, its known fields
+// only; an order it does not have is not found, and it being down is a 503.
+func TestOrderQuery(t *testing.T) {
+	r := newRig(t, jsonAnswer, true)
+	settled := `{"payment_order_id":"ord_9f3a","status":"SETTLED","model":"openai/gpt-oss-120b","chain_id":9688,` +
+		`"asset_address":"0x00000000000000000000000000000000000000aa","payer":"0x00000000000000000000000000000000000000b1",` +
+		`"settle_tx_hash":"0xpay","paid_units":"1033","charged_units":"281","refund_units":"752",` +
+		`"usage":{"prompt_tokens":500,"completion_tokens":300,"cached_tokens":0},"refund":{"status":"CONFIRMED","tx_hash":"0xrefund"},` +
+		`"created_at":"2026-12-11T09:00:00Z","settled_at":"2026-12-11T09:16:00Z","review_reason":"internal","price_input":"0.000000165"}`
+	r.control.views = map[string]string{
+		"ord_9f3a":  settled,
+		"ord_new":   `{"payment_order_id":"ord_new","status":"CREATED","model":"openai/gpt-oss-120b","chain_id":9688,"asset_address":"0xaa","payer":null,"settle_tx_hash":null,"paid_units":"1033","charged_units":null,"refund_units":null,"usage":null,"refund":null,"created_at":"2026-12-11T09:00:00Z","settled_at":null}`,
+		"ord_other": `{"payment_order_id":"ord_9f3a","status":"SETTLED"}`,
+	}
+	get := func(id string) (*http.Response, map[string]any) {
+		t.Helper()
+		resp, err := http.Get(r.proxy.URL + "/v1/x402/orders/" + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+
+	resp, out := get("ord_9f3a")
+	var want map[string]any
+	json.Unmarshal([]byte(settled), &want)
+	delete(want, "review_reason")
+	delete(want, "price_input")
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" ||
+		resp.Header.Get("Cache-Control") != "no-store" || !reflect.DeepEqual(out, want) {
+		t.Fatalf("settled: %d %v\n got %v\nwant %v", resp.StatusCode, resp.Header, out, want)
+	}
+	resp, out = get("ord_new")
+	if v, ok := out["charged_units"]; resp.StatusCode != http.StatusOK || out["status"] != "CREATED" || !ok || v != nil || out["refund"] != nil {
+		t.Fatalf("created: %d %v", resp.StatusCode, out)
+	}
+	if resp, out := get("ord_nobody"); resp.StatusCode != http.StatusNotFound || out["error"].(map[string]any)["type"] != "not_found" {
+		t.Fatalf("unknown: %d %v", resp.StatusCode, out)
+	}
+	// An id the control plane would refuse is not asked about.
+	before := len(r.control.paths)
+	if resp, _ := get("ord%21x"); resp.StatusCode != http.StatusNotFound || len(r.control.paths) != before {
+		t.Fatalf("invalid id: %d, control plane asked %v", resp.StatusCode, r.control.paths[before:])
+	}
+	// Another order than asked for: not passed on.
+	if resp, _ := get("ord_other"); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("another order: %d", resp.StatusCode)
+	}
+	r.control.mu.Lock()
+	r.control.down = true
+	r.control.mu.Unlock()
+	if resp, out := get("ord_9f3a"); resp.StatusCode != http.StatusServiceUnavailable || out["error"].(map[string]any)["type"] != "service_unavailable" {
+		t.Fatalf("control plane down: %d %v", resp.StatusCode, out)
+	}
+	if got := r.control.paths[len(r.control.paths)-1]; got != "GET /x402/orders/ord_9f3a" {
+		t.Fatalf("asked the control plane %q", got)
 	}
 }
