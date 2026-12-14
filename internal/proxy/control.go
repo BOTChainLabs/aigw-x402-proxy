@@ -72,9 +72,6 @@ type Model struct {
 	// TEE is the control plane's tee flag; nil, from a control plane that
 	// does not send it yet, means a TEE model, as every model was then.
 	TEE *bool `json:"tee"`
-	// MaxTokensParam is the field the model's upstream takes the output
-	// bound in: max_completion_tokens, or empty for max_tokens.
-	MaxTokensParam string `json:"max_tokens_param"`
 }
 
 // IsTEE reports whether the model runs only in TEEs: its requests then
@@ -103,11 +100,6 @@ func (c *Control) Model(ctx context.Context, id string) (*Model, error) {
 	}
 	if m.ID == "" || m.Pricing["prompt"] == "" || m.Pricing["completion"] == "" {
 		return nil, fmt.Errorf("control plane: model %s has no prices", id)
-	}
-	// A field the proxy does not know: its bound might not reach the
-	// upstream, so nothing is sold.
-	if m.MaxTokensParam != "" && m.MaxTokensParam != "max_completion_tokens" {
-		return nil, fmt.Errorf("control plane: model %s has max_tokens_param %q", id, m.MaxTokensParam)
 	}
 	return &m, nil
 }
@@ -333,7 +325,7 @@ type Quote struct {
 	Model    string
 	Stream   bool
 	InputMax int64 // the body's bytes plus the chat template's
-	// OutputMax is the request's max_tokens.
+	// OutputMax is the request's output bound (Chat.MaxTokens).
 	OutputMax int64
 	// Prices per token, in USD, as the control plane gave them.
 	PriceInput, PriceOutput, PriceCacheRead string
@@ -347,7 +339,7 @@ const templateTokens = 256
 // NewQuote prices a request (实施方案 v0.2, 五): input_max = body bytes + 256
 // (each token is at least a byte in the upstreams' BPE and SentencePiece
 // tokenizers, and the body has JSON keys and quotes besides), output_max =
-// max_tokens, amount = ceil((input_max × input price + output_max × output
+// the output bound, amount = ceil((input_max × input price + output_max × output
 // price) × 10^6), in integers until the one rounding.
 func NewQuote(c *Chat, m *Model) (*Quote, error) {
 	q := &Quote{Model: m.ID, Stream: c.Stream, InputMax: int64(len(c.Body)) + templateTokens, OutputMax: c.MaxTokens,

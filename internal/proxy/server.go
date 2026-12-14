@@ -91,12 +91,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "Pricing is unavailable; nothing was charged")
 		return
 	}
-	// Before the bounds: the body grows by the bound's field name and by
-	// aci_verified, and the quote's input bound is the body sent.
-	if err := c.UseParam(m.MaxTokensParam); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "The request body could not be re-encoded")
-		return
-	}
+	// Before the bounds: the body grows by aci_verified, and the quote's
+	// input bound is the body sent.
 	if err := c.Verify(m.IsTEE()); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
@@ -104,7 +100,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	// The answer must fit the SDK's result limit (8 MB, a stream's events
 	// included), so the output is bounded below the model's own limit too;
 	// and the context must hold the quote's input bound with it. Fit only
-	// lowers max_tokens, so the body (and the bound) does not grow after.
+	// lowers the bound, so the body (and the bound) does not grow after.
 	limit := s.cfg.MaxOutputTokens
 	if m.MaxOutputLength > 0 && m.MaxOutputLength < limit {
 		limit = m.MaxOutputLength

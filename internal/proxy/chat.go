@@ -16,14 +16,17 @@ type Chat struct {
 	// max_tokens and max_completion_tokens), or the default.
 	MaxTokens int64
 	// Body is the request as the gateway gets it: the client's, with its
-	// output bound written under param alone.
+	// output bound written as boundField alone.
 	Body []byte
 	// bounded: the client set the output bound.
 	bounded bool
-	// param is the field the bound is written in: max_tokens, or the
-	// model's max_tokens_param (UseParam).
-	param string
 }
+
+// boundField is the field the output bound is sent in, for every model:
+// OpenAI's current name, which its newer models require and every upstream
+// we sell takes (team, 2026-12-14). max_tokens is accepted from the client
+// too, and sent as this.
+const boundField = "max_completion_tokens"
 
 // badRequest is a request refused before any payment: a 400 with its message.
 type badRequest string
@@ -93,30 +96,15 @@ func ParseChat(body []byte, defaultMax int64) (*Chat, error) {
 	if bound == 0 {
 		bound = defaultMax
 	}
-	c.MaxTokens, c.param = bound, "max_tokens"
-	// One bound, as max_tokens: upstreams then cannot read a larger one.
-	delete(req, "max_completion_tokens")
-	req["max_tokens"] = json.RawMessage(fmt.Sprint(bound))
+	c.MaxTokens = bound
+	// One bound, as boundField: upstreams then cannot read a larger one.
+	delete(req, "max_tokens")
+	req[boundField] = json.RawMessage(fmt.Sprint(bound))
 	var err error
 	if c.Body, err = json.Marshal(req); err != nil {
 		return nil, badRequest("the body could not be re-encoded")
 	}
 	return c, nil
-}
-
-// UseParam writes the bound under the model's max_tokens_param, such as
-// max_completion_tokens for OpenAI's newer models, which refuse max_tokens;
-// empty means max_tokens. Call it before the bounds: the body grows by the
-// longer name.
-func (c *Chat) UseParam(param string) error {
-	if param == "" {
-		param = "max_tokens"
-	}
-	if param == c.param {
-		return nil
-	}
-	c.param = param
-	return c.setMaxTokens()
 }
 
 // Verify sets the request's provider.aci_verified for its model. A TEE
@@ -178,7 +166,7 @@ func (c *Chat) Fit(maxOutput int64) error {
 		return nil
 	}
 	if c.bounded {
-		return badRequest(fmt.Sprintf("%s is above this model's limit of %d", c.param, maxOutput))
+		return badRequest(fmt.Sprintf("%s is above this model's limit of %d", boundField, maxOutput))
 	}
 	c.MaxTokens = maxOutput
 	return c.setMaxTokens()
@@ -191,8 +179,7 @@ func (c *Chat) setMaxTokens() error {
 		return err
 	}
 	delete(req, "max_tokens")
-	delete(req, "max_completion_tokens")
-	req[c.param] = json.RawMessage(fmt.Sprint(c.MaxTokens))
+	req[boundField] = json.RawMessage(fmt.Sprint(c.MaxTokens))
 	var err error
 	c.Body, err = json.Marshal(req)
 	return err

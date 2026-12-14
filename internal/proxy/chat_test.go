@@ -29,10 +29,11 @@ func TestParseChat(t *testing.T) {
 		if got.Stream != c.stream || got.MaxTokens != c.maxTokens {
 			t.Errorf("%s: stream %v, max tokens %d", name, got.Stream, got.MaxTokens)
 		}
-		// The gateway gets one bound, as max_tokens, and the rest as sent.
+		// The gateway gets one bound, as max_completion_tokens, and the
+		// rest as sent.
 		var fwd map[string]any
 		json.Unmarshal(got.Body, &fwd)
-		if fwd["max_tokens"] != float64(c.maxTokens) || fwd["max_completion_tokens"] != nil || fwd["messages"] == nil {
+		if fwd["max_completion_tokens"] != float64(c.maxTokens) || fwd["max_tokens"] != nil || fwd["messages"] == nil {
 			t.Errorf("%s: forwarded %s", name, got.Body)
 		}
 	}
@@ -78,52 +79,16 @@ func TestParseChat(t *testing.T) {
 // lowered to it instead.
 func TestChatFit(t *testing.T) {
 	c, _ := ParseChat([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":5000}`), 1024)
-	if err := c.Fit(4096); err == nil {
-		t.Fatal("max_tokens above the model's limit accepted")
+	if err := c.Fit(4096); err == nil || !strings.HasPrefix(err.Error(), "max_completion_tokens is above this model's limit of 4096") {
+		t.Fatalf("max_tokens above the model's limit: %v", err)
 	}
 	if err := c.Fit(0); err != nil {
 		t.Fatalf("no known limit: %v", err)
 	}
 	c, _ = ParseChat([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`), 1024)
-	if err := c.Fit(512); err != nil || c.MaxTokens != 512 || !strings.Contains(string(c.Body), `"max_tokens":512`) {
+	if err := c.Fit(512); err != nil || c.MaxTokens != 512 || !strings.Contains(string(c.Body), `"max_completion_tokens":512`) ||
+		strings.Contains(string(c.Body), `"max_tokens"`) {
 		t.Fatalf("default lowered: %v %d %s", err, c.MaxTokens, c.Body)
-	}
-}
-
-// A model whose upstream refuses max_tokens gets the one bound as
-// max_completion_tokens, whichever the client sent; lowered there too.
-func TestChatUseParam(t *testing.T) {
-	msgs := `"messages":[{"role":"user","content":"hi"}]`
-	fields := func(c *Chat) map[string]json.RawMessage {
-		var req map[string]json.RawMessage
-		json.Unmarshal(c.Body, &req)
-		return req
-	}
-	c, _ := ParseChat([]byte(`{"model":"m",`+msgs+`,"max_tokens":500,"max_completion_tokens":300}`), 1024)
-	if err := c.UseParam("max_completion_tokens"); err != nil {
-		t.Fatal(err)
-	}
-	if f := fields(c); string(f["max_completion_tokens"]) != "300" || f["max_tokens"] != nil || f["messages"] == nil {
-		t.Fatalf("sent %s", c.Body)
-	}
-	if err := c.Fit(200); err == nil || !strings.HasPrefix(err.Error(), "max_completion_tokens is above") {
-		t.Fatalf("above the limit: %v", err)
-	}
-	c, _ = ParseChat([]byte(`{"model":"m",`+msgs+`}`), 1024)
-	if err := c.UseParam("max_completion_tokens"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Fit(512); err != nil || c.MaxTokens != 512 {
-		t.Fatalf("default lowered: %v %d", err, c.MaxTokens)
-	}
-	if f := fields(c); string(f["max_completion_tokens"]) != "512" || f["max_tokens"] != nil {
-		t.Fatalf("lowered as %s", c.Body)
-	}
-	// None: max_tokens, as ParseChat wrote it.
-	c, _ = ParseChat([]byte(`{"model":"m",`+msgs+`,"max_completion_tokens":300}`), 1024)
-	before := string(c.Body)
-	if err := c.UseParam(""); err != nil || string(c.Body) != before || string(fields(c)["max_tokens"]) != "300" {
-		t.Fatalf("no param: %v %s", err, c.Body)
 	}
 }
 

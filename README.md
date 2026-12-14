@@ -16,7 +16,7 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
 ## A call
 
 1. `POST /v1/chat/completions`. The proxy checks the request (text messages
-   only, no tools, no `logprobs`/`top_logprobs`, `n` 1, `max_tokens` within the model's limit,
+   only, no tools, no `logprobs`/`top_logprobs`, `n` 1, the output bound within the model's limit,
    `X402_MAX_OUTPUT_TOKENS` and the context left after the input bound
    below, body at most `X402_MAX_BODY_BYTES`) and reads the model's prices
    and limits from the control plane (`GET /models/{id}`), and whether it is
@@ -30,11 +30,10 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
    decision models), 413, or 503 when prices cannot be read.
 2. It quotes the most the call can cost: input bound = the forwarded body's
    bytes + 256,
-   output bound = `max_tokens` (1024 when unset; `max_tokens` and
-   `max_completion_tokens` become one bound, the smaller, sent as
-   `max_tokens`, or as the model's `max_tokens_param` when the control plane
-   lists one: `max_completion_tokens` for OpenAI's newer models, which
-   refuse `max_tokens`; an unknown value is a 503), amount =
+   output bound = `max_completion_tokens` (1024 when unset; a client's
+   `max_tokens` is taken too, and the two become one bound, the smaller,
+   sent as `max_completion_tokens` for every model: OpenAI's current name,
+   which its newer models require and every upstream we sell takes), amount =
    ceil((input bound × input price + output bound × output price) × 10^6)
    USDT base units. Without `PAYMENT-SIGNATURE`, the answer is 402 with
    AgentPay's quote for that amount (`PAYMENT-REQUIRED`).
@@ -105,7 +104,7 @@ proxy's own are lower case (`price_changed`, `order_closed`).
 | `X402_RESULT_TTL` | `1h` | How long answers are kept for retries (at least `1m`). |
 | `X402_MAX_BODY_BYTES` | `1048576` | Largest request body (at most 2 MiB, the SDK's binding limit). |
 | `X402_DEFAULT_MAX_TOKENS` | `1024` | Output bound of a request that sets none; the control plane's `OUTPUT_RESERVE_TOKENS`. |
-| `X402_MAX_OUTPUT_TOKENS` | `16384` | Highest `max_tokens` (at most `32768`): an answer must fit the SDK's 8 MB result limit, a stream's events included. |
+| `X402_MAX_OUTPUT_TOKENS` | `16384` | Highest output bound (at most `32768`): an answer must fit the SDK's 8 MB result limit, a stream's events included. |
 | `AGENTPAY_BASE_URL` | unset | AgentPay's API. All three `AGENTPAY_*` or none (payments off: 503). |
 | `AGENTPAY_SERVICE_ID` | unset | The AgentPay service of the paid chat completions (per-request pricing, DIGEST fulfilment). |
 | `AGENTPAY_PROVIDER_API_KEY` | unset | Secret: the provider project's API key. |

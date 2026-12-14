@@ -68,11 +68,7 @@ func (f *fakeControl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/models/openai/gpt-6.1-terra":
 		// A normal model whose upstream refuses max_tokens.
 		io.WriteString(w, `{"id":"openai/gpt-6.1-terra","context_length":272000,"max_output_length":128000,`+
-			`"max_tokens_param":"max_completion_tokens","pricing":{"prompt":"0.0000011","completion":"0.0000055"},"tee":false}`)
-	case r.URL.Path == "/models/test/new-param":
-		// A field this proxy does not know.
-		io.WriteString(w, `{"id":"test/new-param","context_length":131072,"max_output_length":4096,`+
-			`"max_tokens_param":"max_output_tokens","pricing":{"prompt":"0.0000011","completion":"0.0000055"},"tee":false}`)
+			`"pricing":{"prompt":"0.0000011","completion":"0.0000055"},"tee":false}`)
 	case r.URL.Path == "/models/test/small-context":
 		// A model whose context, not its output limit, bounds max_tokens;
 		// listed without tee, as a control plane before it: a TEE model.
@@ -308,7 +304,7 @@ func jsonAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 	var req map[string]any
 	json.NewDecoder(r.Body).Decode(&req)
-	if req["max_tokens"] != float64(100) {
+	if req["max_completion_tokens"] != float64(100) || req["max_tokens"] != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -400,9 +396,10 @@ func TestChatACIVerified(t *testing.T) {
 	}
 }
 
-// A model with max_tokens_param gets its bound there, and is quoted for the
-// body sent; a field the proxy does not know sells nothing.
-func TestChatMaxTokensParam(t *testing.T) {
+// Every model gets the client's bound as max_completion_tokens, whichever
+// field the client used (OpenAI's newer models refuse max_tokens), and is
+// quoted for the body sent.
+func TestChatBoundField(t *testing.T) {
 	var mu sync.Mutex
 	var sent string
 	r := newRig(t, func(w http.ResponseWriter, req *http.Request) {
@@ -413,32 +410,23 @@ func TestChatMaxTokensParam(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"id":"req_json","choices":[{"message":{"content":"hello"}}]}`)
 	}, true)
-	resp := r.post(t, `{"model":"openai/gpt-6.1-terra","messages":[{"role":"user","content":"hi"}],"max_tokens":100}`)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("terra: %d", resp.StatusCode)
-	}
-	mu.Lock()
-	body := sent
-	mu.Unlock()
-	var got map[string]json.RawMessage
-	json.Unmarshal([]byte(body), &got)
-	if string(got["max_completion_tokens"]) != "100" || got["max_tokens"] != nil {
-		t.Fatalf("sent %s", body)
-	}
-	if q := r.payer.quote(t, 0); q.InputMax != int64(len(body))+templateTokens || q.OutputMax != 100 {
-		t.Fatalf("quote %d/%d for a body of %d bytes", q.InputMax, q.OutputMax, len(body))
-	}
-	resp = r.post(t, `{"model":"test/new-param","messages":[{"role":"user","content":"hi"}],"max_tokens":100}`)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("unknown field: %d", resp.StatusCode)
-	}
-	r.payer.mu.Lock()
-	n := len(r.payer.quotes)
-	r.payer.mu.Unlock()
-	if n != 1 {
-		t.Fatalf("%d quotes", n)
+	for i, model := range []string{"openai/gpt-6.1-terra", "pearl/glm-5.3"} {
+		resp := r.post(t, `{"model":"`+model+`","messages":[{"role":"user","content":"hi"}],"max_tokens":100}`)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: %d", model, resp.StatusCode)
+		}
+		mu.Lock()
+		body := sent
+		mu.Unlock()
+		var got map[string]json.RawMessage
+		json.Unmarshal([]byte(body), &got)
+		if string(got["max_completion_tokens"]) != "100" || got["max_tokens"] != nil {
+			t.Fatalf("%s: sent %s", model, body)
+		}
+		if q := r.payer.quote(t, i); q.InputMax != int64(len(body))+templateTokens || q.OutputMax != 100 {
+			t.Fatalf("%s: quote %d/%d for a body of %d bytes", model, q.InputMax, q.OutputMax, len(body))
+		}
 	}
 }
 

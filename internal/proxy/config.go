@@ -42,7 +42,7 @@ type Config struct {
 	// DefaultMaxTokens is the output bound of a request that sets none, as
 	// the control plane's OUTPUT_RESERVE_TOKENS.
 	DefaultMaxTokens int64
-	// MaxOutputTokens bounds max_tokens below each model's own limit
+	// MaxOutputTokens bounds the output below each model's own limit
 	// (X402_MAX_OUTPUT_TOKENS): an answer, a stream's events included, must
 	// fit the provider SDK's 8 MB result limit, about 250 bytes a token.
 	MaxOutputTokens int64
