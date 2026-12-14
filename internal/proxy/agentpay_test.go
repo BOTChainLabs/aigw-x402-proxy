@@ -397,6 +397,31 @@ func TestAgentPayStreamCut(t *testing.T) {
 	}
 }
 
+// A stream the provider SDK will not keep (past its result limit, as when
+// its lease is lost) stopped on our side: reported error, refunded in full,
+// not interrupted (charged).
+func TestAgentPayStreamNotKept(t *testing.T) {
+	r := newPaidRig(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		event := `data: {"id":"req_big","choices":[{"delta":{"content":"` + strings.Repeat("x", 64<<10) + `"}}]}` + "\n\n"
+		for i := 0; i < 160 && req.Context().Err() == nil; i++ { // 10 MB, past the 8 MB limit
+			if _, err := io.WriteString(w, event); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+	})
+	resp := r.pay(t, streamBody, sign(t, r.quote(t, streamBody), "04"))
+	stream := readStream(t, resp)
+	if resp.StatusCode != 200 || strings.Contains(stream, "[DONE]") {
+		t.Fatalf("%d, ends %q", resp.StatusCode, stream[max(0, len(stream)-200):])
+	}
+	if got := r.control.result(t, "ord_1"); got.Result != "error" || got.GatewayRequestID != "req_big" {
+		t.Fatalf("reported %+v", got)
+	}
+}
+
 // A streamed request the gateway refuses: the stream (begun) ends with the
 // gateway's error as an event, no [DONE]; reported an error (refunded in
 // full).

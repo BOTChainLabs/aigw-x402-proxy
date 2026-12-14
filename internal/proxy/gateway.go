@@ -122,15 +122,20 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 		out.GatewayID = jsonID(body)
 		return out
 	}
-	captured, over, done := relay(w, resp)
+	captured, over, done, werr := relay(w, resp)
 	out.Truncated = over
 	if !over {
 		out.Body = captured
 	}
 	out.GatewayID = streamID(captured)
-	if !done {
+	switch {
+	case errors.Is(werr, errNotKept):
+		// The provider SDK would not keep the answer (its lease lost, past
+		// its result limit): it stopped on our side, so it is not charged.
+		out.Result = "error"
+	case !done:
 		out.Result = "interrupted"
-	} else {
+	default:
 		out.Result = "ok"
 	}
 	return out
@@ -139,8 +144,9 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 // relay serves an event stream as it comes, flushing each read, and keeps
 // its first maxResult bytes; over reports that it was longer. done reports
 // whether it ended with the stream's [DONE] event (unknown, so true, past
-// the limit): false when the client left or the gateway broke off.
-func relay(w http.ResponseWriter, resp *http.Response) (captured []byte, over, done bool) {
+// the limit): false when the client left or the gateway broke off. werr is
+// the write that stopped it, if one did.
+func relay(w http.ResponseWriter, resp *http.Response) (captured []byte, over, done bool, werr error) {
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
 	var buf bytes.Buffer
@@ -155,7 +161,7 @@ func relay(w http.ResponseWriter, resp *http.Response) (captured []byte, over, d
 				buf.Write(chunk[:n])
 			}
 			if _, err := (deadlineWriter{w}).Write(chunk[:n]); err != nil {
-				return buf.Bytes(), over, false
+				return buf.Bytes(), over, false, err
 			}
 			if flusher != nil {
 				flusher.Flush()
@@ -165,11 +171,11 @@ func relay(w http.ResponseWriter, resp *http.Response) (captured []byte, over, d
 			break
 		}
 		if readErr != nil {
-			return buf.Bytes(), over, false
+			return buf.Bytes(), over, false, nil
 		}
 	}
 	body := buf.Bytes()
-	return body, over, over || bytes.Contains(lastEvent(body), []byte("[DONE]"))
+	return body, over, over || bytes.Contains(lastEvent(body), []byte("[DONE]")), nil
 }
 
 // deadlineWriter gives each write to the client writeWait to complete.

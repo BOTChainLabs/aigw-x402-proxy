@@ -463,8 +463,9 @@ func (e *events) Write(b []byte) (int, error) {
 		event := e.pending[:i+2]
 		if !bytes.Equal(bytes.TrimSpace(event), sseDone) {
 			if _, err := e.sw.Write(event); err != nil {
-				e.err = err
-				return 0, err
+				// Never the client's leaving (the SDK keeps the answer then).
+				e.err = fmt.Errorf("%w: %w", errNotKept, err)
+				return 0, e.err
 			}
 		}
 		e.pending = e.pending[i+2:]
@@ -476,6 +477,10 @@ func (e *events) Flush() {
 		e.sw.Flush()
 	}
 }
+
+// errNotKept is a write of the answer the provider SDK refused: its lease was
+// lost, or the answer passed its result limit.
+var errNotKept = errors.New("x402: the answer could not be kept")
 
 // finish ends the answer once the gateway's is over.
 func (e *events) finish(o Outcome) error {

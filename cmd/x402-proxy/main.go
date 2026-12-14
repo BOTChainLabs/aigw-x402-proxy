@@ -70,9 +70,8 @@ func run() error {
 	}
 	// Answers in progress get 25 s to finish, then their reports 10 s to
 	// reach the control plane (the compose gives the container 40 s). An
-	// answer cut short is reported as interrupted and charged by its usage;
-	// a report that does not get through leaves its order to be refunded in
-	// full.
+	// answer still running then ends with the process, unreported, and its
+	// order is refunded in full; so is one whose report does not get through.
 	sctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	err = srv.Shutdown(sctx)

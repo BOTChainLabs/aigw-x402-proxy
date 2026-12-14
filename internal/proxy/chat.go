@@ -32,8 +32,10 @@ func (e badRequest) Error() string { return string(e) }
 
 // refused are the request fields x402 does not sell in its first round
 // (实施方案 v0.2, 五): tools, and audio out. Images, audio and files in are
-// refused in the messages.
-var refused = []string{"tools", "tool_choice", "functions", "function_call", "audio"}
+// refused in the messages. logprobs multiply an answer's size (top_logprobs
+// 20: some 1.5 KB a token), past what the output bound and the provider
+// SDK's result limit assume.
+var refused = []string{"tools", "tool_choice", "functions", "function_call", "audio", "logprobs", "top_logprobs"}
 
 // ParseChat checks a request body: text messages only, one choice, and an
 // output bound, defaultMax when it sets none. The model's own limit is

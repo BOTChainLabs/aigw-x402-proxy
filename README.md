@@ -16,7 +16,7 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
 ## A call
 
 1. `POST /v1/chat/completions`. The proxy checks the request (text messages
-   only, no tools, `n` 1, `max_tokens` within the model's limit,
+   only, no tools, no `logprobs`/`top_logprobs`, `n` 1, `max_tokens` within the model's limit,
    `X402_MAX_OUTPUT_TOKENS` and the context left after the input bound
    below, body at most `X402_MAX_BODY_BYTES`) and reads the model's prices
    and limits from the control plane (`GET /models/{id}`), and whether it is
@@ -53,8 +53,9 @@ agent ──HTTPS──▶ dstack-ingress ──▶ x402-proxy ──▶ private
    The answer is kept on the results volume, AgentPay gets its SHA-256 (never
    the answer), and the same payment sent again gets the kept answer.
 5. It reports the outcome to the control plane: the gateway's request id,
-   `ok`, `error` (the gateway answered an error, or could not be reached) or
-   `interrupted` (the stream was cut short). The control plane charges the
+   `ok`, `error` (the gateway answered an error, or could not be reached, or
+   the provider SDK would not keep the answer: its lease lost, past its 8 MB
+   result limit) or `interrupted` (the stream was cut short). The control plane charges the
    usage the gateway reported, at the quoted prices, and refunds the rest.
 
 The payment step is AgentPay's provider SDK (`agentpay-provider-go`, dynamic

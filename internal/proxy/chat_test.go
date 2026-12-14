@@ -57,6 +57,8 @@ func TestParseChat(t *testing.T) {
 		"tool calls":         `{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"1"}]}]}`,
 		"functions":          `{"model":"m","messages":[{"role":"user","content":"hi"}],"functions":[]}`,
 		"audio out":          `{"model":"m","messages":[{"role":"user","content":"hi"}],"audio":{"voice":"x"}}`,
+		"logprobs":           `{"model":"m","messages":[{"role":"user","content":"hi"}],"logprobs":true}`,
+		"top_logprobs":       `{"model":"m","messages":[{"role":"user","content":"hi"}],"top_logprobs":20}`,
 		"n 2":                `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":2}`,
 		"stream string":      `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":"yes"}`,
 		"zero max":           `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":0}`,
