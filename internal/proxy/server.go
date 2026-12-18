@@ -59,7 +59,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "Pay-per-request calls serve POST /v1/chat/completions only")
 	})
-	return mux
+	return cors(mux)
 }
 
 // chat sells one chat completion: check, quote, pay, forward, report.

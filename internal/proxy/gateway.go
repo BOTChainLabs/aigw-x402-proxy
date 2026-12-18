@@ -90,7 +90,7 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 		return unreachable(w)
 	}
 	defer resp.Body.Close()
-	out := Outcome{Status: resp.StatusCode, Header: passHeaders(resp.Header), ReceiptID: resp.Header.Get("X-Receipt-Id")}
+	out := Outcome{Status: resp.StatusCode, Header: chatHeaders(resp.Header), ReceiptID: resp.Header.Get("X-Receipt-Id")}
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 	maps.Copy(w.Header(), out.Header)
 	sse := ok && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
@@ -292,6 +292,18 @@ func passHeaders(h http.Header) http.Header {
 	out := h.Clone()
 	for _, k := range hopHeaders {
 		out.Del(k)
+	}
+	return out
+}
+
+// chatHeaders are the gateway's headers a paid answer carries, without its
+// CORS headers: the proxy answers browsers by its own (cors).
+func chatHeaders(h http.Header) http.Header {
+	out := passHeaders(h)
+	for k := range out {
+		if strings.HasPrefix(k, "Access-Control-") {
+			delete(out, k)
+		}
 	}
 	return out
 }

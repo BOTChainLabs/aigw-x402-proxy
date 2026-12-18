@@ -91,6 +91,14 @@ Payment errors carry AgentPay's codes as AgentPay names them
 (`QUOTE_EXPIRED`, `AGENTPAY_UNAVAILABLE`, …), which its payers act on; the
 proxy's own are lower case (`price_changed`, `order_closed`).
 
+Browsers: the AgentPay developer platform's pages (`https://agentpay.bohr.life`,
+`https://agentpay.botchain.ai`) may make a paid call. Their preflight
+(`OPTIONS`) is answered 204 (`POST`; `Content-Type`, `PAYMENT-SIGNATURE`,
+`X-AgentPay-Quote-Id`), and each answer to them carries their origin in
+`Access-Control-Allow-Origin` and exposes `PAYMENT-REQUIRED`,
+`PAYMENT-RESPONSE` and `Retry-After`. Other origins get no CORS headers from
+the proxy.
+
 ## Configuration
 
 | Variable | Default | |
