@@ -422,6 +422,8 @@ func errorEvent(status int, body []byte) []byte {
 // cutShort ends a stream the gateway broke off, in place of [DONE].
 var cutShort = []byte(`data: {"error":{"message":"The answer was cut short","type":"upstream_error"}}` + "\n\n")
 
+var emptyReplyEvent = []byte(`data: {"error":{"message":"` + emptyReplyMessage + `","type":"upstream_error"}}` + "\n\n")
+
 // events passes the gateway's answer to the SDK's stream writer, which has
 // sent the client 200 and its event-stream headers already. An event stream
 // goes on event by event, but its [DONE]. Any other answer (the gateway's
@@ -494,6 +496,9 @@ func (e *events) finish(o Outcome) error {
 		if _, err := e.sw.Write(e.pending); err != nil {
 			return err
 		}
+	}
+	if o.EmptyReply {
+		return e.sw.SetTerminator(emptyReplyEvent)
 	}
 	if o.Result != "ok" {
 		return e.sw.SetTerminator(cutShort)

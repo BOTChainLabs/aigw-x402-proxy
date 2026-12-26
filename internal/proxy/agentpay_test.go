@@ -315,8 +315,45 @@ func TestAgentPayJSON(t *testing.T) {
 	}
 }
 
-// readStream reads a whole SSE answer.
-func readStream(t *testing.T, resp *http.Response) string {
+func TestAgentPayJSONWithoutReply(t *testing.T) {
+	const request = `{"model":"pearl/glm-5.3","messages":[{"role":"user","content":"你可以做什么"}],"max_completion_tokens":1024}`
+	r := newPaidRig(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"req_only_reasoning","choices":[{"finish_reason":"length","message":{"content":null,"reasoning_content":"unfinished reasoning"}}],"usage":{"prompt_tokens":9,"completion_tokens":1024}}`)
+	})
+	paid := sign(t, r.quote(t, request), "01")
+	for _, attempt := range []string{"initial request", "replay"} {
+		resp := r.pay(t, request, paid)
+		body := readPaidBody(t, resp)
+		if resp.StatusCode != http.StatusBadGateway || resp.Header.Get(agentpay.PaymentResponseHeader) != payResp ||
+			!strings.Contains(body, `"type":"upstream_error"`) || !strings.Contains(body, emptyReplyMessage) || strings.Contains(body, "unfinished reasoning") {
+			t.Fatalf("%s: %d %v %s", attempt, resp.StatusCode, resp.Header, body)
+		}
+	}
+	if got := r.control.result(t, "ord_1"); got != (Result{GatewayRequestID: "req_only_reasoning", Result: "error", HTTPStatus: http.StatusBadGateway}) {
+		t.Fatalf("reported %+v", got)
+	}
+	if r.gatewayCalls() != 1 {
+		t.Fatalf("gateway called %d times", r.gatewayCalls())
+	}
+}
+
+func TestAgentPayJSONWithRefusal(t *testing.T) {
+	const reply = `{"id":"req_refusal","choices":[{"message":{"content":null,"refusal":"I cannot help with that."}}]}`
+	r := newPaidRig(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, reply)
+	})
+	resp := r.pay(t, chatBody, sign(t, r.quote(t, chatBody), "01"))
+	if body := readPaidBody(t, resp); resp.StatusCode != http.StatusOK || body != reply {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	if got := r.control.result(t, "ord_1"); got != (Result{GatewayRequestID: "req_refusal", Result: "ok", HTTPStatus: http.StatusOK}) {
+		t.Fatalf("reported %+v", got)
+	}
+}
+
+func readPaidBody(t *testing.T, resp *http.Response) string {
 	t.Helper()
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
@@ -354,7 +391,7 @@ func TestAgentPayStream(t *testing.T) {
 		!strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		t.Fatalf("%d %v", resp.StatusCode, resp.Header)
 	}
-	stream := readStream(t, resp)
+	stream := readPaidBody(t, resp)
 	if strings.Count(stream, "[DONE]") != 1 || !strings.HasSuffix(stream, "data: [DONE]\n\n") ||
 		!strings.Contains(stream, `"content":"he"`) || !strings.Contains(stream, `"content":"llo"`) {
 		t.Fatalf("stream %q", stream)
@@ -369,11 +406,27 @@ func TestAgentPayStream(t *testing.T) {
 		t.Fatal("order not marked as a stream")
 	}
 	resp = r.pay(t, streamBody, payment)
-	if again := readStream(t, resp); resp.StatusCode != 200 || again != stream {
+	if again := readPaidBody(t, resp); resp.StatusCode != 200 || again != stream {
 		t.Fatalf("replay %d %q", resp.StatusCode, again)
 	}
 	if r.gatewayCalls() != 1 {
 		t.Fatalf("gateway called %d times", r.gatewayCalls())
+	}
+}
+
+func TestAgentPayStreamWithoutReply(t *testing.T) {
+	r := newPaidRig(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"id":"req_only_reasoning","choices":[{"delta":{"reasoning_content":"unfinished reasoning"}}]}`+"\n\n")
+		io.WriteString(w, `data: {"id":"req_only_reasoning","choices":[{"delta":{"content":" "},"finish_reason":"length"}]}`+"\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	})
+	resp := r.pay(t, streamBody, sign(t, r.quote(t, streamBody), "02"))
+	if body := readPaidBody(t, resp); resp.StatusCode != http.StatusOK || strings.Contains(body, "[DONE]") || !strings.HasSuffix(body, string(emptyReplyEvent)) {
+		t.Fatalf("%d %q", resp.StatusCode, body)
+	}
+	if got := r.control.result(t, "ord_1"); got != (Result{GatewayRequestID: "req_only_reasoning", Result: "error", HTTPStatus: http.StatusOK}) {
+		t.Fatalf("reported %+v", got)
 	}
 }
 
@@ -387,7 +440,7 @@ func TestAgentPayStreamCut(t *testing.T) {
 		panic(http.ErrAbortHandler)
 	})
 	resp := r.pay(t, streamBody, sign(t, r.quote(t, streamBody), "03"))
-	stream := readStream(t, resp)
+	stream := readPaidBody(t, resp)
 	if resp.StatusCode != 200 || strings.Contains(stream, "[DONE]") || !strings.Contains(stream, `"content":"he"`) ||
 		!strings.HasSuffix(stream, string(cutShort)) {
 		t.Fatalf("%d %q", resp.StatusCode, stream)
@@ -413,7 +466,7 @@ func TestAgentPayStreamNotKept(t *testing.T) {
 		io.WriteString(w, "data: [DONE]\n\n")
 	})
 	resp := r.pay(t, streamBody, sign(t, r.quote(t, streamBody), "04"))
-	stream := readStream(t, resp)
+	stream := readPaidBody(t, resp)
 	if resp.StatusCode != 200 || strings.Contains(stream, "[DONE]") {
 		t.Fatalf("%d, ends %q", resp.StatusCode, stream[max(0, len(stream)-200):])
 	}
@@ -432,7 +485,7 @@ func TestAgentPayStreamGatewayError(t *testing.T) {
 		io.WriteString(w, `{"error":{"message":"busy"}}`)
 	})
 	resp := r.pay(t, streamBody, sign(t, r.quote(t, streamBody), "04"))
-	if body := readStream(t, resp); resp.StatusCode != 200 || body != "data: {\"error\":{\"message\":\"busy\"}}\n\n" {
+	if body := readPaidBody(t, resp); resp.StatusCode != 200 || body != "data: {\"error\":{\"message\":\"busy\"}}\n\n" {
 		t.Fatalf("%d %q", resp.StatusCode, body)
 	}
 	if got := r.control.result(t, "ord_1"); got.Result != "error" || got.HTTPStatus != 429 {
@@ -595,7 +648,7 @@ func TestAgentPayClaimRefused(t *testing.T) {
 	r.control.started["ord_1"] = true
 	r.control.mu.Unlock()
 	resp = r.pay(t, streamBody, sign(t, r.quote(t, streamBody), "0b"))
-	if body := readStream(t, resp); resp.StatusCode != 200 || !strings.HasPrefix(body, "data: ") ||
+	if body := readPaidBody(t, resp); resp.StatusCode != 200 || !strings.HasPrefix(body, "data: ") ||
 		!strings.Contains(body, `"code":"order_closed"`) || strings.Contains(body, "[DONE]") || r.gatewayCalls() != 0 {
 		t.Fatalf("stream: %d %q, gateway %d", resp.StatusCode, body, r.gatewayCalls())
 	}

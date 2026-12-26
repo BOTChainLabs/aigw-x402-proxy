@@ -164,7 +164,7 @@ func (s *Server) fulfil(ctx context.Context, w http.ResponseWriter, c *Chat, ord
 		s.receipts.remember(out.ReceiptID, out.GatewayID)
 	}
 	s.log.Info("x402: answered", "order", orderID, "model", c.Model, "stream", c.Stream, "status", out.Status,
-		"result", out.Result, "request", out.GatewayID, "truncated", out.Truncated, "ms", time.Since(start).Milliseconds())
+		"result", out.Result, "request", out.GatewayID, "truncated", out.Truncated, "empty_reply", out.EmptyReply, "ms", time.Since(start).Milliseconds())
 	status := out.Status
 	if status < 100 || status > 599 {
 		status = 499
