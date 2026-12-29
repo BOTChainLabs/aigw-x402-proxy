@@ -33,6 +33,8 @@ const upstreamWait = 11 * time.Minute
 // would otherwise hold the handler and the gateway's upstream call open.
 var writeWait = time.Minute
 
+const emptyReplyMessage = "The gateway returned no usable reply"
+
 func NewGateway(base *url.URL, host, key string) *Gateway {
 	t := direct()
 	t.ResponseHeaderTimeout = upstreamWait
@@ -58,6 +60,8 @@ type Outcome struct {
 	// error, or could not be reached) or interrupted (the answer was cut
 	// short: the client or the upstream left).
 	Result string
+	// EmptyReply means the gateway finished without assistant text or a refusal.
+	EmptyReply bool
 	// Refused: the control plane did not let the order be answered (see
 	// Server.fulfil); the gateway was not called and nothing is reported.
 	Refused bool
@@ -92,7 +96,6 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 	defer resp.Body.Close()
 	out := Outcome{Status: resp.StatusCode, Header: chatHeaders(resp.Header), ReceiptID: resp.Header.Get("X-Receipt-Id")}
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
-	maps.Copy(w.Header(), out.Header)
 	sse := ok && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	if !sse {
 		// Whole: the gateway sent it once the model finished.
@@ -102,6 +105,12 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 		if len(body) > maxResult {
 			out.Truncated = true
 		}
+		out.GatewayID = jsonID(body)
+		if ok && readErr == nil && !out.Truncated && !hasJSONReply(body) {
+			writeError(w, http.StatusBadGateway, "upstream_error", emptyReplyMessage)
+			return Outcome{Status: http.StatusBadGateway, GatewayID: out.GatewayID, Result: "error", EmptyReply: true}
+		}
+		maps.Copy(w.Header(), out.Header)
 		w.WriteHeader(resp.StatusCode)
 		dw := deadlineWriter{w}
 		_, writeErr := dw.Write(body)
@@ -119,9 +128,9 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 		if !out.Truncated {
 			out.Body = body
 		}
-		out.GatewayID = jsonID(body)
 		return out
 	}
+	maps.Copy(w.Header(), out.Header)
 	captured, over, done, werr := relay(w, resp)
 	out.Truncated = over
 	if !over {
@@ -135,10 +144,59 @@ func (g *Gateway) Chat(ctx context.Context, w http.ResponseWriter, body []byte, 
 		out.Result = "error"
 	case !done:
 		out.Result = "interrupted"
+	case !over && !hasStreamReply(captured):
+		out.Result, out.EmptyReply = "error", true
 	default:
 		out.Result = "ok"
 	}
 	return out
+}
+
+type replyText struct {
+	Content string `json:"content"`
+	Refusal string `json:"refusal"`
+}
+
+func (r replyText) present() bool {
+	return strings.TrimSpace(r.Content) != "" || strings.TrimSpace(r.Refusal) != ""
+}
+
+func hasJSONReply(body []byte) bool {
+	var completion struct {
+		Choices []struct {
+			Message replyText `json:"message"`
+		} `json:"choices"`
+	}
+	return json.Unmarshal(body, &completion) == nil && len(completion.Choices) == 1 && completion.Choices[0].Message.present()
+}
+
+func hasStreamReply(body []byte) bool {
+	var data []byte
+	for line := range bytes.Lines(body) {
+		line = bytes.TrimRight(line, "\r\n")
+		if len(line) == 0 {
+			if streamEventHasReply(data) {
+				return true
+			}
+			data = data[:0]
+		} else if field, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			data = append(data, field...)
+			data = append(data, '\n')
+		}
+	}
+	return streamEventHasReply(data)
+}
+
+func streamEventHasReply(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	var event struct {
+		Choices []struct {
+			Delta replyText `json:"delta"`
+		} `json:"choices"`
+	}
+	return json.Unmarshal(data, &event) == nil && len(event.Choices) == 1 && event.Choices[0].Delta.present()
 }
 
 // relay serves an event stream as it comes, flushing each read, and keeps

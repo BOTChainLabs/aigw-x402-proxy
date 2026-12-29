@@ -619,7 +619,7 @@ func TestReceipts(t *testing.T) {
 		}
 	}
 	resp = r.post(t, streamBody)
-	readStream(t, resp)
+	readPaidBody(t, resp)
 	if code, body := get("/v1/aci/receipts/req_sse"); code != 200 || !strings.Contains(body, "rcpt-00bb") {
 		t.Fatalf("a stream's, by its answer's id: %d %s", code, body)
 	}
